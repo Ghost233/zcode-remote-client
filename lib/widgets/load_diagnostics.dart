@@ -3,27 +3,41 @@
 /// the browser exposes DSH's unencrypted mux envelope.
 const loadDiagnosticsScript = r'''
 (() => {
-  if (window.top !== window || window.__zcodeLoadDiagnostics) return;
+  if (window.top !== window) return;
+  if (window.__zcodeLoadDiagnostics) {
+    window.__zcodeLoadDiagnosticsSetEnabled?.(true);
+    return;
+  }
+  let active = true;
+  window.__zcodeLoadDiagnosticsSetEnabled = enabled => {
+    active = enabled === true;
+    if (!active) {
+      pending.clear();
+      recent.length = 0;
+    }
+  };
   const labels = new Set(['session/list', 'session/modelCatalog',
     'session/follow', 'workspace/follow', 'session/events', 'session/page']);
   const pending = new Map(), recent = [];
   let seq = 0;
   const ms = () => Math.round(performance.now());
   const begin = name => {
-    if (pending.size >= 64) return null;
+    if (!active || pending.size >= 64) return null;
     const id = ++seq;
     pending.set(id, {id, name, start: ms()});
     return id;
   };
   const record = value => {
+    if (!active) return;
     recent.push(value);
     if (recent.length > 40) recent.shift();
   };
-  const end = (id, status) => {
+  const end = (id, status, frameChars) => {
     const r = pending.get(id);
     if (!r) return;
     pending.delete(id);
-    record({id, name: r.name, status, duration: ms() - r.start});
+    record({id, name: r.name, status, duration: ms() - r.start,
+      ...(frameChars === undefined ? {} : {frameChars})});
   };
   window.__zcodeLoadDiagnostics = () => ({
     page: String(performance.timeOrigin),
@@ -43,6 +57,7 @@ const loadDiagnosticsScript = r'''
   // Passive, same-origin only. No caching policy, network, or resource changes.
   try {
     new PerformanceObserver(list => {
+      if (!active) return;
       for (const e of list.getEntries()) {
         try {
           const u = new URL(e.name, document.baseURI);
@@ -59,6 +74,7 @@ const loadDiagnosticsScript = r'''
   } catch (_) {}
   const fetchOriginal = window.fetch;
   if (typeof fetchOriginal === 'function') window.fetch = function(input) {
+    if (!active) return Reflect.apply(fetchOriginal, this, arguments);
     const route = pathOf(input).match(/\/api\/(session|workspace)[/.]([a-zA-Z]+)$/);
     const name = route && route[1] + '/' + route[2];
     if (!labels.has(name)) return Reflect.apply(fetchOriginal, this, arguments);
@@ -74,7 +90,7 @@ const loadDiagnosticsScript = r'''
   if (typeof Original !== 'function') return;
   window.WebSocket = new Proxy(Original, {construct(target, args, receiver) {
     const socket = Reflect.construct(target, args, receiver);
-    if (!/\/api\/remote\.mux$/.test(pathOf(args[0]))) return socket;
+    if (!active || !/\/api\/remote\.mux$/.test(pathOf(args[0]))) return socket;
     const streams = new Map(), originalSend = socket.send;
     const handshake = begin('WebSocket');
     socket.addEventListener('open', () => end(handshake, 'connected'), {once: true});
@@ -86,6 +102,10 @@ const loadDiagnosticsScript = r'''
     socket.addEventListener('close', finish, {once: true});
     socket.addEventListener('error', finish, {once: true});
     socket.send = function(data) {
+      if (!active) {
+        streams.clear();
+        return Reflect.apply(originalSend, this, arguments);
+      }
       let id = null;
       try {
         // Only inspect known metadata, never retain the envelope or payload.
@@ -96,7 +116,7 @@ const loadDiagnosticsScript = r'''
               !streams.has(msg.streamId) && streams.size < 64) {
             const readyGate = msg.endpoint === '$events';
             id = begin(readyGate ? 'DSH 连接就绪' : msg.endpoint);
-            if (id !== null) streams.set(msg.streamId, {id, readyGate});
+            if (id !== null) streams.set(msg.streamId, {id, readyGate, name: msg.endpoint});
           } else if (msg.type === 'cancel' && streams.has(msg.streamId)) {
             end(streams.get(msg.streamId).id, 'interrupted');
             streams.delete(msg.streamId);
@@ -112,6 +132,7 @@ const loadDiagnosticsScript = r'''
       }
     };
     socket.addEventListener('message', ({data}) => {
+      if (!active) { streams.clear(); return; }
       if (typeof data !== 'string' || !streams.size) return;
       // DSH JSON envelope starts with type and streamId. Read at most the
       // prefix; never parse a large history snapshot on the UI thread twice.
@@ -120,7 +141,10 @@ const loadDiagnosticsScript = r'''
       const watched = streams.get(m[2]);
       if (watched.readyGate && m[1] === 'item' &&
           !/^\s*,\s*"value"\s*:\s*\{\s*"type"\s*:\s*"ready"/.test(data.slice(m[0].length, m[0].length + 96))) return;
-      end(watched.id, m[1] === 'item' ? (watched.readyGate ? 'connected' : 'firstFrame') : (m[1] === 'error' ? 'error' : 'interrupted'));
+      // String.length is a cheap UTF-16 size hint, not bytes on the wire.
+      // Do not parse or copy the potentially large frame for its diagnostics.
+      end(watched.id, m[1] === 'item' ? (watched.readyGate ? 'connected' : 'firstFrame') : (m[1] === 'error' ? 'error' : 'interrupted'),
+        m[1] === 'item' && watched.name === 'session/follow' ? data.length : undefined);
       streams.delete(m[2]);
     });
     return socket;
@@ -129,11 +153,18 @@ const loadDiagnosticsScript = r'''
 ''';
 
 class LoadDiagnosticRecord {
-  const LoadDiagnosticRecord(this.id, this.name, this.status, this.duration);
+  const LoadDiagnosticRecord(
+    this.id,
+    this.name,
+    this.status,
+    this.duration, {
+    this.frameChars,
+  });
   final int id;
   final String name;
   final String status;
   final int duration;
+  final int? frameChars;
 
   static const _names = {
     'session/list',
@@ -174,7 +205,21 @@ class LoadDiagnosticRecord {
         duration < 0) {
       return null;
     }
-    return LoadDiagnosticRecord(id, name, status, duration);
+    final size = input['frameChars'];
+    return LoadDiagnosticRecord(
+      id,
+      name,
+      status,
+      duration,
+      frameChars:
+          name == 'session/follow' &&
+              status == 'firstFrame' &&
+              size is int &&
+              size > 0 &&
+              size <= 1073741824
+          ? size
+          : null,
+    );
   }
 
   String get stage => switch (status) {

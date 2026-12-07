@@ -53,3 +53,12 @@ test('resource probe reports same-origin JavaScript without recording resource U
   emit(Array.from({length: 50}, (_, i) => entry('https://site.test/a.js?v=' + i)));
   assert.equal(window.__zcodeLoadDiagnostics().recent.length, 40);
 });
+
+test('diagnostics can attach to the current WebView and stays above the error overlay', () => {
+  const host = read('lib/widgets/browser_view.dart');
+  assert.match(host, /_store\.addListener\(_onDiagnosticSettingsChanged\)/);
+  assert.match(host, /addUserScript\(userScript: _diagnosticScript\)/);
+  assert.match(host, /evaluateJavascript\(\s*source: enabled\s*\? loadDiagnosticsScript/);
+  const section = host.slice(host.indexOf('// 主框架加载失败'));
+  assert.match(section, /if \(store\.loadDiagnosticsEnabled\)[\s\S]+?DiagnosticToolbar/);
+});

@@ -1,0 +1,104 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
+
+import 'package:flutter/material.dart';
+
+import 'load_diagnostics.dart';
+
+class DiagnosticSnapshot {
+  const DiagnosticSnapshot({
+    this.attached = false,
+    this.waiting = const [],
+    this.recent = const [],
+  });
+  final bool attached;
+  final List<LoadDiagnosticRecord> waiting;
+  final List<LoadDiagnosticRecord> recent;
+}
+
+class DiagnosticToolbar extends StatelessWidget {
+  const DiagnosticToolbar({
+    super.key,
+    required this.progress,
+    required this.snapshot,
+    required this.onTap,
+  });
+  final double progress;
+  final ValueListenable<DiagnosticSnapshot> snapshot;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    bottom: false,
+    child: Material(
+      color: Theme.of(context).colorScheme.surface,
+      child: ValueListenableBuilder(
+        valueListenable: snapshot,
+        builder: (context, state, _) {
+          final waiting = state.waiting.firstOrNull;
+          return InkWell(
+            onTap: onTap,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (progress < 1 || waiting != null)
+                  LinearProgressIndicator(
+                    minHeight: 2,
+                    value: progress < 1 ? progress : null,
+                  ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  child: Text(
+                    waiting != null
+                        ? '加载诊断 · ${waiting.name} 等待 ${waiting.elapsed}'
+                        : state.attached
+                        ? '加载诊断 · ${state.recent.length} 条记录'
+                        : '加载诊断 · 正在连接当前网页',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    ),
+  );
+}
+
+class DiagnosticDetail extends StatelessWidget {
+  const DiagnosticDetail({super.key, required this.snapshot});
+  final ValueListenable<DiagnosticSnapshot> snapshot;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: ValueListenableBuilder(
+      valueListenable: snapshot,
+      builder: (context, state, _) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.all(16),
+        children: [
+          const Text('加载诊断 · 本页最近记录'),
+          const Text('开启前的请求可能漏记。要诊断冷启动，可保持开关开启后重新打开网页。'),
+          const Text('只显示可识别的请求。首帧已到不代表历史已渲染。'),
+          if (state.waiting.isEmpty && state.recent.isEmpty)
+            ListTile(title: Text(state.attached ? '暂无可识别请求' : '正在连接当前网页…')),
+          for (final r in [...state.waiting, ...state.recent])
+            ListTile(
+              dense: true,
+              title: Text(r.name),
+              subtitle: Text(
+                r.frameChars == null
+                    ? r.stage
+                    : '${r.stage} · ${r.frameChars} 个 UTF-16 单元（解码后）',
+              ),
+              trailing: Text(r.elapsed),
+            ),
+        ],
+      ),
+    ),
+  );
+}

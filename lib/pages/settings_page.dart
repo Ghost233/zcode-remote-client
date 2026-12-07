@@ -346,7 +346,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             SwitchListTile(
               title: const Text('加载诊断'),
-              subtitle: const Text('开启后重新打开应用开始记录。在页顶可查看请求的等待和本页记录。'),
+              subtitle: const Text('开启后当前网页顶部即显示入口。若要捕获页面刚启动的请求，可手动刷新网页。'),
               value: store.loadDiagnosticsEnabled,
               onChanged: (enabled) => store.setLoadDiagnosticsEnabled(enabled),
             ),

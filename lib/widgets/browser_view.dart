@@ -1,4 +1,4 @@
-import 'dart:async' show Timer;
+import 'dart:async' show Timer, unawaited;
 import 'dart:convert' show jsonDecode;
 import 'dart:collection' show UnmodifiableListView;
 import 'dart:io' show Platform;
@@ -17,6 +17,7 @@ import '../services/keep_alive.dart';
 import 'browser_session.dart';
 import 'glass.dart';
 import 'load_diagnostics.dart';
+import 'load_diagnostics_panel.dart';
 import 'web_scripts.dart';
 
 /// 桌面模式使用的桌面版 Chrome UA（Windows）。
@@ -370,12 +371,73 @@ class BrowserViewState extends State<BrowserView>
   PullToRefreshController? _pullToRefresh;
   InAppWebViewHitTestResult? _lastHitTest;
   double _progress = 0;
-  late final bool _diagnosticsAtCreation;
+  late bool _diagnosticsEnabled;
+  bool _diagnosticScriptRegistered = false;
+  Future<void> _diagnosticSync = Future.value();
+  static const _diagnosticGroup = 'zcode-load-diagnostics';
+  static final _diagnosticScript = UserScript(
+    groupName: _diagnosticGroup,
+    source: loadDiagnosticsScript,
+    injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+    forMainFrameOnly: true,
+  );
+  final _diagnosticSnapshot = ValueNotifier(const DiagnosticSnapshot());
   Timer? _diagnosticTimer;
   bool _diagnosticPolling = false;
   int _diagnosticEpoch = 0;
-  List<LoadDiagnosticRecord> _diagnosticWaiting = [];
-  List<LoadDiagnosticRecord> _diagnosticRecent = [];
+  void _onDiagnosticSettingsChanged() {
+    if (_diagnosticsEnabled == _store.loadDiagnosticsEnabled) return;
+    _diagnosticsEnabled = _store.loadDiagnosticsEnabled;
+    _diagnosticEpoch++;
+    _diagnosticSnapshot.value = const DiagnosticSnapshot();
+    _syncDiagnostics();
+  }
+
+  void _syncDiagnostics() {
+    final controller = _controller;
+    if (controller == null) return;
+    _diagnosticTimer?.cancel();
+    if (_diagnosticsEnabled) {
+      _diagnosticTimer = Timer.periodic(
+        const Duration(milliseconds: 650),
+        (_) => unawaited(_pollDiagnostics()),
+      );
+    }
+    // Serialize register/unregister during rapid toggles; do not reload or
+    // replace the selected WebView and its live session.
+    _diagnosticSync = _diagnosticSync.then((_) async {
+      if (!mounted || controller != _controller) return;
+      final enabled = _diagnosticsEnabled;
+      try {
+        if (enabled && !_diagnosticScriptRegistered) {
+          await controller.addUserScript(userScript: _diagnosticScript);
+          _diagnosticScriptRegistered = true;
+        } else if (!enabled && _diagnosticScriptRegistered) {
+          await controller.removeUserScriptsByGroupName(
+            groupName: _diagnosticGroup,
+          );
+          _diagnosticScriptRegistered = false;
+        }
+      } catch (_) {
+        // Some WebView versions only support injection in the current page.
+      }
+      if (!mounted ||
+          controller != _controller ||
+          enabled != _diagnosticsEnabled) {
+        return;
+      }
+      try {
+        await controller.evaluateJavascript(
+          source: enabled
+              ? loadDiagnosticsScript
+              : 'window.__zcodeLoadDiagnosticsSetEnabled?.(false)',
+        );
+      } catch (_) {
+        // The page may be navigating; onLoadStop retries on the new document.
+      }
+      if (enabled) await _pollDiagnostics();
+    });
+  }
 
   Future<void> _pollDiagnostics() async {
     if (_diagnosticPolling || !_store.loadDiagnosticsEnabled) return;
@@ -406,15 +468,18 @@ class BrowserViewState extends State<BrowserView>
       final waiting = records(value['pending'])
         ..sort((a, b) => b.duration.compareTo(a.duration));
       final recent = records(value['recent']).reversed.toList();
-      if (waiting.isEmpty &&
-          _diagnosticWaiting.isEmpty &&
-          recent.firstOrNull?.id == _diagnosticRecent.firstOrNull?.id) {
+      final previous = _diagnosticSnapshot.value;
+      if (previous.attached &&
+          waiting.isEmpty &&
+          previous.waiting.isEmpty &&
+          recent.firstOrNull?.id == previous.recent.firstOrNull?.id) {
         return;
       }
-      setState(() {
-        _diagnosticWaiting = waiting;
-        _diagnosticRecent = recent;
-      });
+      _diagnosticSnapshot.value = DiagnosticSnapshot(
+        attached: true,
+        waiting: waiting,
+        recent: recent,
+      );
     } catch (_) {
       // Platform views can briefly be inaccessible during navigation.
     } finally {
@@ -425,25 +490,7 @@ class BrowserViewState extends State<BrowserView>
   void _showDiagnostics() {
     showModalBottomSheet<void>(
       context: context,
-      builder: (context) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.all(16),
-          children: [
-            const Text('加载诊断 · 本页最近记录'),
-            const Text('只记录已捕获的请求，早期请求可能漏记。首帧已到不代表历史已渲染。'),
-            if (_diagnosticWaiting.isEmpty && _diagnosticRecent.isEmpty)
-              const ListTile(title: Text('暂无可识别请求')),
-            for (final r in [..._diagnosticWaiting, ..._diagnosticRecent])
-              ListTile(
-                dense: true,
-                title: Text(r.name),
-                subtitle: Text(r.stage),
-                trailing: Text(r.elapsed),
-              ),
-          ],
-        ),
-      ),
+      builder: (context) => DiagnosticDetail(snapshot: _diagnosticSnapshot),
     );
   }
 
@@ -520,7 +567,8 @@ class BrowserViewState extends State<BrowserView>
   void initState() {
     super.initState();
     _store = context.read<DeviceStore>();
-    _diagnosticsAtCreation = _store.loadDiagnosticsEnabled;
+    _diagnosticsEnabled = _store.loadDiagnosticsEnabled;
+    _store.addListener(_onDiagnosticSettingsChanged);
     widget.pageZoom.addListener(_applyPageZoom);
     if (Platform.isAndroid) {
       pinchZoom.value = _store.pinchZoomEnabled;
@@ -542,7 +590,9 @@ class BrowserViewState extends State<BrowserView>
 
   @override
   void dispose() {
+    _store.removeListener(_onDiagnosticSettingsChanged);
     _diagnosticTimer?.cancel();
+    _diagnosticSnapshot.dispose();
     widget.pageZoom.removeListener(_applyPageZoom);
     panMode.dispose();
     pinchZoom.dispose();
@@ -883,6 +933,7 @@ class BrowserViewState extends State<BrowserView>
     // 桌面模式是"创建时"快照：UA / 原生 contentMode / 视口脚本都只能随
     // WebView 重建生效，切换开关时由外部重建当前会话。
     final desktopMode = store.desktopMode;
+    final initialDiagnosticScript = _diagnosticsEnabled;
     return Stack(
       children: [
         InAppWebView(
@@ -893,12 +944,7 @@ class BrowserViewState extends State<BrowserView>
           // 组合态回车防护常驻注入；Enter 重映射（全平台，见脚本内
           // 移动端兜底逻辑）；桌面模式追加视口脚本。
           initialUserScripts: UnmodifiableListView([
-            if (_diagnosticsAtCreation)
-              UserScript(
-                source: loadDiagnosticsScript,
-                injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-                forMainFrameOnly: true,
-              ),
+            if (initialDiagnosticScript) _diagnosticScript,
             UserScript(
               source: kImeEnterGuardScript,
               injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
@@ -940,12 +986,9 @@ class BrowserViewState extends State<BrowserView>
           ),
           onWebViewCreated: (controller) {
             _controller = controller;
-            if (_diagnosticsAtCreation) {
-              _diagnosticTimer?.cancel();
-              _diagnosticTimer = Timer.periodic(
-                const Duration(milliseconds: 650),
-                (_) => _pollDiagnostics(),
-              );
+            _diagnosticScriptRegistered = initialDiagnosticScript;
+            if (_diagnosticsEnabled || _diagnosticScriptRegistered) {
+              _syncDiagnostics();
             }
             widget.onControllerReady(controller);
             if (Platform.isAndroid) {
@@ -955,15 +998,13 @@ class BrowserViewState extends State<BrowserView>
           },
           onLoadStart: (controller, url) {
             _diagnosticEpoch++;
-            setState(() {
-              _mainFrameError = null;
-              _diagnosticWaiting = [];
-              _diagnosticRecent = [];
-            });
+            _diagnosticSnapshot.value = const DiagnosticSnapshot();
+            setState(() => _mainFrameError = null);
           },
           onLoadStop: (controller, url) async {
             _pullToRefresh?.endRefreshing();
             setState(() => _progress = 1);
+            _syncDiagnostics();
             // Windows 的 CSS 缩放打在文档上，新文档会丢，加载完重打。
             // 原生缩放（macOS pageZoom / Android textZoom）是 WebView
             // 自身属性，跨加载保留，不重放。
@@ -1063,45 +1104,6 @@ class BrowserViewState extends State<BrowserView>
             ),
           ),
 
-        if (_diagnosticsAtCreation && store.loadDiagnosticsEnabled)
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 0,
-            child: SafeArea(
-              bottom: false,
-              child: Material(
-                color: Theme.of(context).colorScheme.surface,
-                child: InkWell(
-                  onTap: _showDiagnostics,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (_progress < 1 || _diagnosticWaiting.isNotEmpty)
-                        LinearProgressIndicator(
-                          minHeight: 2,
-                          value: _progress < 1 ? _progress : null,
-                        ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        child: Text(
-                          _diagnosticWaiting.isNotEmpty
-                              ? '${_diagnosticWaiting.first.name} · 等待 ${_diagnosticWaiting.first.elapsed}（${_diagnosticWaiting.length} 项）'
-                              : '加载诊断 · ${_diagnosticRecent.length} 条记录',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-
         // 主框架加载失败的玻璃错误页
         if (_mainFrameError != null)
           Positioned.fill(
@@ -1164,6 +1166,17 @@ class BrowserViewState extends State<BrowserView>
                   ),
                 ),
               ),
+            ),
+          ),
+        if (store.loadDiagnosticsEnabled)
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            child: DiagnosticToolbar(
+              progress: _progress,
+              snapshot: _diagnosticSnapshot,
+              onTap: _showDiagnostics,
             ),
           ),
       ],
