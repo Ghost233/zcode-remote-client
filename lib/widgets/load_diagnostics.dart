@@ -15,12 +15,15 @@ const loadDiagnosticsScript = r'''
     pending.set(id, {id, name, start: ms()});
     return id;
   };
+  const record = value => {
+    recent.push(value);
+    if (recent.length > 40) recent.shift();
+  };
   const end = (id, status) => {
     const r = pending.get(id);
     if (!r) return;
     pending.delete(id);
-    recent.push({id, name: r.name, status, duration: ms() - r.start});
-    if (recent.length > 40) recent.shift();
+    record({id, name: r.name, status, duration: ms() - r.start});
   };
   window.__zcodeLoadDiagnostics = () => ({
     page: String(performance.timeOrigin),
@@ -37,6 +40,23 @@ const loadDiagnosticsScript = r'''
       return u.pathname;
     } catch (_) { return ''; }
   }
+  // Passive, same-origin only. No caching policy, network, or resource changes.
+  try {
+    new PerformanceObserver(list => {
+      for (const e of list.getEntries()) {
+        try {
+          const u = new URL(e.name, document.baseURI);
+          if (u.origin !== location.origin || !/\.m?js$/i.test(u.pathname) ||
+              !Number.isFinite(e.duration)) continue;
+          const status = e.responseStatus === 304 ? 'jsValidated' :
+            e.transferSize > 0 ? 'jsTransferred' :
+            e.transferSize === 0 && e.decodedBodySize > 0 ? 'jsLocal' : null;
+          if (!status) continue;
+          record({id: ++seq, name: 'JS 资源', status, duration: Math.max(0, Math.round(e.duration))});
+        } catch (_) {}
+      }
+    }).observe({type: 'resource', buffered: true});
+  } catch (_) {}
   const fetchOriginal = window.fetch;
   if (typeof fetchOriginal === 'function') window.fetch = function(input) {
     const route = pathOf(input).match(/\/api\/(session|workspace)[/.]([a-zA-Z]+)$/);
@@ -124,6 +144,7 @@ class LoadDiagnosticRecord {
     'session/page',
     'WebSocket',
     'DSH 连接就绪',
+    'JS 资源',
   };
   static const _states = {
     'waiting',
@@ -132,6 +153,9 @@ class LoadDiagnosticRecord {
     'connected',
     'error',
     'interrupted',
+    'jsLocal',
+    'jsValidated',
+    'jsTransferred',
   };
 
   static LoadDiagnosticRecord? parse(Object? input) {
@@ -159,6 +183,9 @@ class LoadDiagnosticRecord {
     'firstFrame' => '首帧已到',
     'connected' => '已连接',
     'interrupted' => '中断',
+    'jsLocal' => '未产生网络传输',
+    'jsValidated' => '304 缓存校验',
+    'jsTransferred' => '有网络传输',
     _ => '失败',
   };
 

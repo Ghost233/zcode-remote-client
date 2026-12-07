@@ -222,23 +222,9 @@ const String kEnterRemapScript = '''
 })();
 ''';
 
-/// 页面可见性钉死「前台」（v1.6.9，仅移动端注入）。
-///
-/// 后台保活的最后一环。前台服务保主进程与网络、渲染进程优先级钉扎
-/// 保 WebSocket 的执行环境，本脚本保证页面不知道自己进过后台：
-/// zcode 页面（和多数长连接页面一样）监听 visibilitychange，回到
-/// visible 时做唤醒探测——ping 几秒没回应就判定僵尸连接，清空已渲染
-/// 内容重连重放，用户看到的就是「切回前台明显刷新一遍」。把
-/// hidden/visibilityState 钉成 false/visible、拦掉 visibilitychange
-/// 监听后，页面始终认为自己在前台：退后台不主动断连，回前台也不走
-/// 探测重连；连接还活着时整个往返完全无感，连接真死了页面的常规
-/// 断线重连（由 socket close 触发，与可见性无关）也在后台静默完成。
-///
-/// 只拦可见性一族事件与 document 上的 freeze/resume（Chromium 页面
-/// 生命周期事件）；不碰 window 的 focus/blur（编辑器焦点语义敏感），
-/// hasFocus 恒 true 与钉死的状态自洽。系统层的定时器节流与 rAF 暂停
-/// 由 Chromium 按真实可见性决定，脚本改不了，也不影响本方案成立：
-/// 页面的事件驱动主路径（WebSocket 消息）不受节流影响。
+/// iOS 保留既有的页面可见性守卫。Android 使用 WebView 原生生命周期，
+/// 否则切回时网页收不到可见性变化，无法按自身逻辑重新检查连接。
+/// ZCode 不合成事件、不主动重载页面；已回收的渲染器仍由宿主按需重建。
 const String kVisibilityGuardScript = '''
 (function() {
   if (window.__zcodeVisGuard) return;
@@ -926,9 +912,8 @@ class BrowserViewState extends State<BrowserView>
                 source: kDesktopViewportScript,
                 injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
               ),
-            // 移动端可见性钉死前台：页面退后台不断连、回前台不走
-            // 「探测→重连→整屏重建」（完整机制见脚本顶部注释）。
-            if (Platform.isAndroid || Platform.isIOS)
+            // Android 透传真实可见性，避免吞掉网页自己的恢复信号。
+            if (Platform.isIOS)
               UserScript(
                 source: kVisibilityGuardScript,
                 injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
@@ -964,8 +949,7 @@ class BrowserViewState extends State<BrowserView>
             }
             widget.onControllerReady(controller);
             if (Platform.isAndroid) {
-              // 钉渲染进程优先级：退后台不被降级/冻结/回收（WebSocket
-              // 存活的执行环境）。方法内部自带平台与特性门控。
+              // 保留后台渲染器优先级；系统仍可能节流或回收渲染器。
               BackgroundKeepAlive.pinWebViewRenderers();
             }
           },
@@ -990,8 +974,8 @@ class BrowserViewState extends State<BrowserView>
             // AT_DOCUMENT_START 已装上，这里只防注入时序异常。
             await controller.evaluateJavascript(source: kImeEnterGuardScript);
             await controller.evaluateJavascript(source: kEnterRemapScript);
-            // 可见性守卫同样兜底重注（幂等，仅移动端）。
-            if (Platform.isAndroid || Platform.isIOS) {
+            // iOS 守卫兜底重注；Android 不覆盖浏览器生命周期。
+            if (Platform.isIOS) {
               await controller.evaluateJavascript(
                 source: kVisibilityGuardScript,
               );
