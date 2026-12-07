@@ -344,6 +344,12 @@ class _SettingsPageState extends State<SettingsPage> {
               value: store.bubbleEnabled,
               onChanged: (v) => store.setBubbleEnabled(v),
             ),
+            SwitchListTile(
+              title: const Text('加载诊断'),
+              subtitle: const Text('开启后重新打开应用开始记录。在页顶可查看请求的等待和本页记录。'),
+              value: store.loadDiagnosticsEnabled,
+              onChanged: (enabled) => store.setLoadDiagnosticsEnabled(enabled),
+            ),
             const Divider(height: 32),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -354,10 +360,12 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             SwitchListTile(
               title: const Text('内存吃紧时自动回收会话'),
-              subtitle: const Text('系统内存压力达到紧急级别（3）时自动销毁后台会话的内核'
-                  '回收内存——页签保留，点击即恢复；危急级别（4）连当前会话'
-                  '一起重建并提示。悬浮球角标实时显示当前压力级别'
-                  '（绿 1 正常 · 橙 2 警告 · 红 3 紧急 · 深红 4 危急）'),
+              subtitle: const Text(
+                '系统内存压力达到紧急级别（3）时自动销毁后台会话的内核'
+                '回收内存——页签保留，点击即恢复；危急级别（4）连当前会话'
+                '一起重建并提示。悬浮球角标实时显示当前压力级别'
+                '（绿 1 正常 · 橙 2 警告 · 红 3 紧急 · 深红 4 危急）',
+              ),
               value: store.autoReclaimOnPressure,
               onChanged: (v) => store.setAutoReclaimOnPressure(v),
             ),

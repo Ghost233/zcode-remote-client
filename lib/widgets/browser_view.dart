@@ -1,3 +1,5 @@
+import 'dart:async' show Timer;
+import 'dart:convert' show jsonDecode;
 import 'dart:collection' show UnmodifiableListView;
 import 'dart:io' show Platform;
 
@@ -14,6 +16,7 @@ import '../services/device_store.dart';
 import '../services/keep_alive.dart';
 import 'browser_session.dart';
 import 'glass.dart';
+import 'load_diagnostics.dart';
 import 'web_scripts.dart';
 
 /// 桌面模式使用的桌面版 Chrome UA（Windows）。
@@ -381,6 +384,83 @@ class BrowserViewState extends State<BrowserView>
   PullToRefreshController? _pullToRefresh;
   InAppWebViewHitTestResult? _lastHitTest;
   double _progress = 0;
+  late final bool _diagnosticsAtCreation;
+  Timer? _diagnosticTimer;
+  bool _diagnosticPolling = false;
+  int _diagnosticEpoch = 0;
+  List<LoadDiagnosticRecord> _diagnosticWaiting = [];
+  List<LoadDiagnosticRecord> _diagnosticRecent = [];
+
+  Future<void> _pollDiagnostics() async {
+    if (_diagnosticPolling || !_store.loadDiagnosticsEnabled) return;
+    final controller = _controller;
+    if (controller == null) return;
+    final epoch = _diagnosticEpoch;
+    _diagnosticPolling = true;
+    try {
+      final raw = await controller.evaluateJavascript(
+        source: 'JSON.stringify(window.__zcodeLoadDiagnostics?.() ?? null)',
+      );
+      if (!mounted ||
+          epoch != _diagnosticEpoch ||
+          !_store.loadDiagnosticsEnabled ||
+          raw is! String ||
+          raw.length > 24000) {
+        return;
+      }
+      final value = jsonDecode(raw);
+      if (value is! Map) return;
+      List<LoadDiagnosticRecord> records(Object? list) => list is List
+          ? list
+                .take(64)
+                .map(LoadDiagnosticRecord.parse)
+                .whereType<LoadDiagnosticRecord>()
+                .toList()
+          : [];
+      final waiting = records(value['pending'])
+        ..sort((a, b) => b.duration.compareTo(a.duration));
+      final recent = records(value['recent']).reversed.toList();
+      if (waiting.isEmpty &&
+          _diagnosticWaiting.isEmpty &&
+          recent.firstOrNull?.id == _diagnosticRecent.firstOrNull?.id) {
+        return;
+      }
+      setState(() {
+        _diagnosticWaiting = waiting;
+        _diagnosticRecent = recent;
+      });
+    } catch (_) {
+      // Platform views can briefly be inaccessible during navigation.
+    } finally {
+      _diagnosticPolling = false;
+    }
+  }
+
+  void _showDiagnostics() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Text('加载诊断 · 本页最近记录'),
+            const Text('只记录已捕获的请求，早期请求可能漏记。首帧已到不代表历史已渲染。'),
+            if (_diagnosticWaiting.isEmpty && _diagnosticRecent.isEmpty)
+              const ListTile(title: Text('暂无可识别请求')),
+            for (final r in [..._diagnosticWaiting, ..._diagnosticRecent])
+              ListTile(
+                dense: true,
+                title: Text(r.name),
+                subtitle: Text(r.stage),
+                trailing: Text(r.elapsed),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   WebResourceError? _mainFrameError;
 
   /// initState 里 read 一次（dispose 时 context 已不可用，靠它摘监听）。
@@ -422,6 +502,10 @@ class BrowserViewState extends State<BrowserView>
         // 字体缩放 textZoom（两者互不相干，各平台实现只认自己的键）。
         pageZoom: widget.pageZoom.value,
         textZoom: (widget.pageZoom.value * 100).round(),
+        // Android 在首个请求前一次性应用缩放设置，不再启动后回写快照。
+        supportZoom: Platform.isAndroid ? pinchZoom.value : null,
+        builtInZoomControls: Platform.isAndroid ? pinchZoom.value : null,
+        displayZoomControls: Platform.isAndroid ? false : null,
         // iOS 安全区：交给 WKWebView 原生自动内缩（Safari 同款行为），
         // 滚动内容避开刘海/灵动岛/Home Indicator，背景仍铺满全屏。
         // 插件默认 NEVER 是旧方案失效的根源之一。
@@ -450,6 +534,7 @@ class BrowserViewState extends State<BrowserView>
   void initState() {
     super.initState();
     _store = context.read<DeviceStore>();
+    _diagnosticsAtCreation = _store.loadDiagnosticsEnabled;
     widget.pageZoom.addListener(_applyPageZoom);
     if (Platform.isAndroid) {
       pinchZoom.value = _store.pinchZoomEnabled;
@@ -471,6 +556,7 @@ class BrowserViewState extends State<BrowserView>
 
   @override
   void dispose() {
+    _diagnosticTimer?.cancel();
     widget.pageZoom.removeListener(_applyPageZoom);
     panMode.dispose();
     pinchZoom.dispose();
@@ -506,7 +592,7 @@ class BrowserViewState extends State<BrowserView>
 
   /// Android：双指缩放 = WebView 缩放设置（supportZoom + 内建缩放控件，
   /// 不显示系统缩放按钮）。运行时切换即时生效；插件默认是开，开关
-  /// 默认关，所以 WebView 创建后也要按开关状态显式应用一次。
+  /// 默认关，初始值由 WebView 创建时的设置快照一次性应用。
   Future<void> _applyPinchSettings(
     InAppWebViewController c,
     bool enabled,
@@ -567,8 +653,7 @@ class BrowserViewState extends State<BrowserView>
   // ---------- 会话接口：导航 ----------
 
   @override
-  Future<bool> canGoBack() async =>
-      await _controller?.canGoBack() ?? false;
+  Future<bool> canGoBack() async => await _controller?.canGoBack() ?? false;
 
   @override
   Future<void> goBack() => _controller?.goBack() ?? Future.value();
@@ -822,6 +907,12 @@ class BrowserViewState extends State<BrowserView>
           // 组合态回车防护常驻注入；Enter 重映射（全平台，见脚本内
           // 移动端兜底逻辑）；桌面模式追加视口脚本。
           initialUserScripts: UnmodifiableListView([
+            if (_diagnosticsAtCreation)
+              UserScript(
+                source: loadDiagnosticsScript,
+                injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                forMainFrameOnly: true,
+              ),
             UserScript(
               source: kImeEnterGuardScript,
               injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
@@ -864,17 +955,27 @@ class BrowserViewState extends State<BrowserView>
           ),
           onWebViewCreated: (controller) {
             _controller = controller;
+            if (_diagnosticsAtCreation) {
+              _diagnosticTimer?.cancel();
+              _diagnosticTimer = Timer.periodic(
+                const Duration(milliseconds: 650),
+                (_) => _pollDiagnostics(),
+              );
+            }
             widget.onControllerReady(controller);
-            // 插件默认开双指缩放，开关默认关：创建时按开关状态显式应用。
             if (Platform.isAndroid) {
-              _applyPinchSettings(controller, pinchZoom.value);
               // 钉渲染进程优先级：退后台不被降级/冻结/回收（WebSocket
               // 存活的执行环境）。方法内部自带平台与特性门控。
               BackgroundKeepAlive.pinWebViewRenderers();
             }
           },
           onLoadStart: (controller, url) {
-            setState(() => _mainFrameError = null);
+            _diagnosticEpoch++;
+            setState(() {
+              _mainFrameError = null;
+              _diagnosticWaiting = [];
+              _diagnosticRecent = [];
+            });
           },
           onLoadStop: (controller, url) async {
             _pullToRefresh?.endRefreshing();
@@ -975,6 +1076,45 @@ class BrowserViewState extends State<BrowserView>
               minHeight: 2.5,
               backgroundColor: Colors.transparent,
               valueColor: const AlwaysStoppedAnimation(Color(0xFF5B5CE2)),
+            ),
+          ),
+
+        if (_diagnosticsAtCreation && store.loadDiagnosticsEnabled)
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            child: SafeArea(
+              bottom: false,
+              child: Material(
+                color: Theme.of(context).colorScheme.surface,
+                child: InkWell(
+                  onTap: _showDiagnostics,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (_progress < 1 || _diagnosticWaiting.isNotEmpty)
+                        LinearProgressIndicator(
+                          minHeight: 2,
+                          value: _progress < 1 ? _progress : null,
+                        ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: Text(
+                          _diagnosticWaiting.isNotEmpty
+                              ? '${_diagnosticWaiting.first.name} · 等待 ${_diagnosticWaiting.first.elapsed}（${_diagnosticWaiting.length} 项）'
+                              : '加载诊断 · ${_diagnosticRecent.length} 条记录',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
 

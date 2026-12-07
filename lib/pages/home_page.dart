@@ -1,5 +1,6 @@
 
 
+import 'dart:async' show unawaited;
 import 'dart:io' show Platform;
 
 import 'package:collection/collection.dart';
@@ -38,6 +39,8 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final List<String> _openIds = [];
+  late final DeviceStore _startupStore;
+  bool _startupHandled = false;
   final Map<String, InAppWebViewController> _controllers = {};
   final Map<String, ValueNotifier<double>> _pageZooms = {};
   final Map<String, GlobalKey> _viewKeys = {};
@@ -77,6 +80,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _startupStore = context.read<DeviceStore>();
+    _startupStore.addListener(_restoreStartupSession);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _restoreStartupSession());
     _checkUpdatesOnStart();
     // 下载结束后若人还在后台且用户没开保活：撤掉为下载临时挂的前台
     // 服务，不留一条名不副实的常驻通知（开了保活则继续挂着护会话）。
@@ -93,6 +99,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     // 系统内存吃紧（Android onTrimMemory 转发）：主动挂起不可见会话，
     // 抢在系统把整个进程组连根杀之前自己优雅回收（v1.7.0 修后台闪退）。
     BackgroundKeepAlive.setOnTrimMemory(_onSystemTrimMemory);
+  }
+
+  void _restoreStartupSession() {
+    if (!mounted || _startupHandled || !_startupStore.hasLoaded) return;
+    _startupHandled = true;
+    _startupStore.removeListener(_restoreStartupSession);
+    final id = _startupStore.startupSessionId;
+    if (_openIds.isEmpty && id != null && _startupStore.currentId == id) {
+      _open(id);
+    }
   }
 
   void _onDownloadStatusChanged() {
@@ -161,6 +177,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _startupStore.removeListener(_restoreStartupSession);
     MemoryGuard.instance.stop();
     BackgroundKeepAlive.setOnTrimMemory(null);
     DownloadManager.instance.status.removeListener(_onDownloadStatusChanged);
@@ -174,6 +191,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _open(String id) {
     if (!_openIds.contains(id)) {
+      unawaited(_startupStore.setRestoreSessionOnLaunch(true));
       setState(() {
         _openIds.add(id);
         // 缩放默认 1.0：切 tab 期间各自的缩放保留在内存里，但应用
@@ -213,6 +231,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       // 不够两个会话了：退出分屏
       if (_openIds.length < 2) _splitOn = false;
     });
+    if (_openIds.isEmpty) {
+      unawaited(_startupStore.setRestoreSessionOnLaunch(false));
+    }
     // 关掉的是当前会话且还有其他会话保活着 → 切到最近打开的那个，
     // 保留其缩放，只收起平移模式。
     final store = context.read<DeviceStore>();

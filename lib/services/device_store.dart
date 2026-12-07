@@ -11,6 +11,7 @@ import 'keep_alive.dart';
 class DeviceStore extends ChangeNotifier {
   static const _kDevices = 'devices_v1';
   static const _kCurrent = 'current_device_id';
+  static const _kRestoreSession = 'restore_session_on_launch';
   static const _kBubbleEnabled = 'bubble_enabled';
   static const _kToolbarDx = 'toolbar_dx';
   static const _kToolbarDy = 'toolbar_dy';
@@ -18,10 +19,14 @@ class DeviceStore extends ChangeNotifier {
   static const _kDesktopMode = 'desktop_mode';
   static const _kPinchZoom = 'pinch_zoom_enabled';
   static const _kKeepAlive = 'keep_alive_enabled';
+  static const _kLoadDiagnostics = 'load_diagnostics_enabled';
   static const _kAutoReclaim = 'auto_reclaim_on_pressure';
 
   List<RemoteDevice> devices = [];
   String? currentId;
+  bool hasLoaded = false;
+  String? startupSessionId;
+  bool _restoreSessionOnLaunch = true;
 
   /// 悬浮控制栏（悬浮球+工具栏二合一）是否显示。
   bool bubbleEnabled = true;
@@ -44,6 +49,8 @@ class DeviceStore extends ChangeNotifier {
   /// 后台保活（Android 前台服务：退后台保持会话连接不刷新），默认开。
   /// iOS 系统不允许第三方后台保活，此开关只在 Android 生效。
   bool keepAliveEnabled = true;
+
+  bool loadDiagnosticsEnabled = false;
 
   /// 内存吃紧时自动回收会话（macOS：系统内存压力达紧急级别时销毁后台
   /// 会话 WebView 回收 WebContent 高水位，危急时连当前会话一起重建），
@@ -68,10 +75,13 @@ class DeviceStore extends ChangeNotifier {
             .toList();
       } catch (_) {}
     }
-    currentId = prefs.getString(_kCurrent);
-    if (currentId == null && devices.isNotEmpty) {
-      currentId = devices.first.id;
-    }
+    final savedId = prefs.getString(_kCurrent);
+    final hasSavedDevice = devices.any((device) => device.id == savedId);
+    currentId = hasSavedDevice ? savedId : devices.firstOrNull?.id;
+    _restoreSessionOnLaunch = prefs.getBool(_kRestoreSession) ?? true;
+    startupSessionId = _restoreSessionOnLaunch && hasSavedDevice
+        ? savedId
+        : null;
     bubbleEnabled = prefs.getBool(_kBubbleEnabled) ?? true;
     toolbarDx = prefs.getDouble(_kToolbarDx);
     toolbarDy = prefs.getDouble(_kToolbarDy);
@@ -79,11 +89,21 @@ class DeviceStore extends ChangeNotifier {
     desktopMode = prefs.getBool(_kDesktopMode) ?? false;
     pinchZoomEnabled = prefs.getBool(_kPinchZoom) ?? false;
     keepAliveEnabled = prefs.getBool(_kKeepAlive) ?? true;
+    loadDiagnosticsEnabled = prefs.getBool(_kLoadDiagnostics) ?? false;
     autoReclaimOnPressure = prefs.getBool(_kAutoReclaim) ?? true;
     // 同步给原生侧：MainActivity.onPause 挂保活服务时读原生自己的
     // 持久化开关。每次加载都同步一次，保证两侧状态最终一致。
     unawaited(BackgroundKeepAlive.syncEnabled(keepAliveEnabled));
+    hasLoaded = true;
     notifyListeners();
+  }
+
+  /// 用户主动关闭最后一个会话后，下次冷启动保留空白页。
+  Future<void> setRestoreSessionOnLaunch(bool enabled) async {
+    if (_restoreSessionOnLaunch == enabled) return;
+    _restoreSessionOnLaunch = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kRestoreSession, _restoreSessionOnLaunch);
   }
 
   Future<void> _saveDevices() async {
@@ -226,6 +246,13 @@ class DeviceStore extends ChangeNotifier {
     await prefs.setBool(_kKeepAlive, enabled);
     unawaited(BackgroundKeepAlive.syncEnabled(enabled));
     notifyListeners();
+  }
+
+  Future<void> setLoadDiagnosticsEnabled(bool enabled) async {
+    loadDiagnosticsEnabled = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kLoadDiagnostics, enabled);
   }
 
   Future<void> setAutoReclaimOnPressure(bool enabled) async {
