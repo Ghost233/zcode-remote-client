@@ -3,7 +3,7 @@ import 'dart:convert' show jsonDecode;
 import 'dart:collection' show UnmodifiableListView;
 import 'dart:io' show Platform;
 
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -472,7 +472,7 @@ class BrowserViewState extends State<BrowserView>
       if (previous.attached &&
           waiting.isEmpty &&
           previous.waiting.isEmpty &&
-          recent.firstOrNull?.id == previous.recent.firstOrNull?.id) {
+          listEquals(recent, previous.recent)) {
         return;
       }
       _diagnosticSnapshot.value = DiagnosticSnapshot(
@@ -934,7 +934,7 @@ class BrowserViewState extends State<BrowserView>
     // WebView 重建生效，切换开关时由外部重建当前会话。
     final desktopMode = store.desktopMode;
     final initialDiagnosticScript = _diagnosticsEnabled;
-    return Stack(
+    final content = Stack(
       children: [
         InAppWebView(
           initialUrlRequest: URLRequest(url: WebUri(widget.device.url)),
@@ -1092,8 +1092,8 @@ class BrowserViewState extends State<BrowserView>
           // 文件上传（<input type=file>）由插件在各平台原生处理。
         ),
 
-        // 顶部细进度条
-        if (_progress < 1)
+        // 调试栏有自己的进度条；普通模式保留原细进度条。
+        if (!store.loadDiagnosticsEnabled && _progress < 1)
           Align(
             alignment: Alignment.topCenter,
             child: LinearProgressIndicator(
@@ -1168,18 +1168,17 @@ class BrowserViewState extends State<BrowserView>
               ),
             ),
           ),
-        if (store.loadDiagnosticsEnabled)
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 0,
-            child: DiagnosticToolbar(
+      ],
+    );
+    return DiagnosticViewport(
+      toolbar: store.loadDiagnosticsEnabled
+          ? DiagnosticToolbar(
               progress: _progress,
               snapshot: _diagnosticSnapshot,
               onTap: _showDiagnostics,
-            ),
-          ),
-      ],
+            )
+          : null,
+      child: content,
     );
   }
 }

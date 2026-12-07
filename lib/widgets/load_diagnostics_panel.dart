@@ -15,6 +15,24 @@ class DiagnosticSnapshot {
   final List<LoadDiagnosticRecord> recent;
 }
 
+/// Keep a fixed child position so toggling diagnostics resizes rather than
+/// re-creating the native WebView.
+class DiagnosticViewport extends StatelessWidget {
+  const DiagnosticViewport({super.key, this.toolbar, required this.child});
+
+  final Widget? toolbar;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      toolbar ?? const SizedBox.shrink(),
+      Expanded(child: child),
+    ],
+  );
+}
+
 class DiagnosticToolbar extends StatelessWidget {
   const DiagnosticToolbar({
     super.key,
@@ -38,6 +56,7 @@ class DiagnosticToolbar extends StatelessWidget {
           return InkWell(
             onTap: onTap,
             child: Column(
+              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (progress < 1 || waiting != null)
@@ -90,11 +109,7 @@ class DiagnosticDetail extends StatelessWidget {
             ListTile(
               dense: true,
               title: Text(r.name),
-              subtitle: Text(
-                r.frameChars == null
-                    ? r.stage
-                    : '${r.stage} · ${r.frameChars} 个 UTF-16 单元（解码后）',
-              ),
+              subtitle: Text([r.stage, ...r.sizeDetails].join('\n')),
               trailing: Text(r.elapsed),
             ),
         ],

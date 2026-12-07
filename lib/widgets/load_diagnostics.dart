@@ -8,10 +8,11 @@ const loadDiagnosticsScript = r'''
     window.__zcodeLoadDiagnosticsSetEnabled?.(true);
     return;
   }
-  let active = true;
+  let active = true, epoch = 0, pendingSizes = 0;
   window.__zcodeLoadDiagnosticsSetEnabled = enabled => {
     active = enabled === true;
     if (!active) {
+      epoch++;
       pending.clear();
       recent.length = 0;
     }
@@ -32,12 +33,13 @@ const loadDiagnosticsScript = r'''
     recent.push(value);
     if (recent.length > 40) recent.shift();
   };
-  const end = (id, status, frameChars) => {
+  const end = (id, status) => {
     const r = pending.get(id);
     if (!r) return;
     pending.delete(id);
-    record({id, name: r.name, status, duration: ms() - r.start,
-      ...(frameChars === undefined ? {} : {frameChars})});
+    const result = {id, name: r.name, status, duration: ms() - r.start};
+    record(result);
+    return result;
   };
   window.__zcodeLoadDiagnostics = () => ({
     page: String(performance.timeOrigin),
@@ -54,20 +56,61 @@ const loadDiagnosticsScript = r'''
       return u.pathname;
     } catch (_) { return ''; }
   }
-  // Passive, same-origin only. No caching policy, network, or resource changes.
+  function routeName(path) {
+    const route = path.match(/\/api\/(session|workspace)[/.]([a-zA-Z]+)$/);
+    return route && route[1] + '/' + route[2];
+  }
+  // Count UTF-8 without encoding or copying the page's history snapshot.
+  // Large frames yield between chunks, and disabling diagnostics drops the result.
+  function frameSize(data, result) {
+    const chunk = 65536, large = data.length > chunk;
+    if (!result || (large && pendingSizes >= 2)) return;
+    let i = 0, bytes = 0;
+    const generation = epoch;
+    if (large) pendingSizes++;
+    const step = () => {
+      if (active && generation === epoch) {
+        const until = Math.min(i + chunk, data.length);
+        for (; i < until; i++) {
+          const c = data.charCodeAt(i);
+          if (c < 0x80) bytes++;
+          else if (c < 0x800) bytes += 2;
+          else if (c >= 0xd800 && c <= 0xdbff &&
+                   data.charCodeAt(i + 1) >= 0xdc00 && data.charCodeAt(i + 1) <= 0xdfff) {
+            bytes += 4;
+            i++;
+          } else bytes += 3;
+        }
+        if (i < data.length) { setTimeout(step, 0); return; }
+        result.frameBytes = bytes;
+      }
+      if (large) pendingSizes--;
+    };
+    if (large) setTimeout(step, 0);
+    else step();
+  }
+  // Passive, same-origin only. Resource Timing supplies wire (incl. headers)
+  // and decoded-body figures without consuming the application's Response.
   try {
     new PerformanceObserver(list => {
       if (!active) return;
       for (const e of list.getEntries()) {
         try {
           const u = new URL(e.name, document.baseURI);
-          if (u.origin !== location.origin || !/\.m?js$/i.test(u.pathname) ||
-              !Number.isFinite(e.duration)) continue;
-          const status = e.responseStatus === 304 ? 'jsValidated' :
+          if (u.origin !== location.origin || !Number.isFinite(e.duration)) continue;
+          const isJs = /\.m?js$/i.test(u.pathname);
+          const route = routeName(u.pathname);
+          if (!isJs && (e.initiatorType !== 'fetch' || !labels.has(route))) continue;
+          const transferKnown = Number.isSafeInteger(e.transferSize) &&
+            (e.transferSize > 0 || (e.transferSize === 0 && e.decodedBodySize > 0));
+          const status = isJs ? (e.responseStatus === 304 ? 'jsValidated' :
             e.transferSize > 0 ? 'jsTransferred' :
-            e.transferSize === 0 && e.decodedBodySize > 0 ? 'jsLocal' : null;
-          if (!status) continue;
-          record({id: ++seq, name: 'JS 资源', status, duration: Math.max(0, Math.round(e.duration))});
+            transferKnown ? 'jsLocal' : null) : 'httpBody';
+          if (!status || (!isJs && !transferKnown && !(e.decodedBodySize > 0))) continue;
+          record({id: ++seq, name: isJs ? 'JS 资源' : route, status,
+            duration: Math.max(0, Math.round(e.duration)),
+            ...(transferKnown ? {transferBytes: e.transferSize} : {}),
+            ...(e.decodedBodySize > 0 ? {bodyBytes: e.decodedBodySize} : {})});
         } catch (_) {}
       }
     }).observe({type: 'resource', buffered: true});
@@ -75,8 +118,7 @@ const loadDiagnosticsScript = r'''
   const fetchOriginal = window.fetch;
   if (typeof fetchOriginal === 'function') window.fetch = function(input) {
     if (!active) return Reflect.apply(fetchOriginal, this, arguments);
-    const route = pathOf(input).match(/\/api\/(session|workspace)[/.]([a-zA-Z]+)$/);
-    const name = route && route[1] + '/' + route[2];
+    const name = routeName(pathOf(input));
     if (!labels.has(name)) return Reflect.apply(fetchOriginal, this, arguments);
     const id = begin(name);
     try {
@@ -141,10 +183,8 @@ const loadDiagnosticsScript = r'''
       const watched = streams.get(m[2]);
       if (watched.readyGate && m[1] === 'item' &&
           !/^\s*,\s*"value"\s*:\s*\{\s*"type"\s*:\s*"ready"/.test(data.slice(m[0].length, m[0].length + 96))) return;
-      // String.length is a cheap UTF-16 size hint, not bytes on the wire.
-      // Do not parse or copy the potentially large frame for its diagnostics.
-      end(watched.id, m[1] === 'item' ? (watched.readyGate ? 'connected' : 'firstFrame') : (m[1] === 'error' ? 'error' : 'interrupted'),
-        m[1] === 'item' && watched.name === 'session/follow' ? data.length : undefined);
+      const result = end(watched.id, m[1] === 'item' ? (watched.readyGate ? 'connected' : 'firstFrame') : (m[1] === 'error' ? 'error' : 'interrupted'));
+      if (m[1] === 'item' && !watched.readyGate) frameSize(data, result);
       streams.delete(m[2]);
     });
     return socket;
@@ -158,13 +198,39 @@ class LoadDiagnosticRecord {
     this.name,
     this.status,
     this.duration, {
-    this.frameChars,
+    this.frameBytes,
+    this.transferBytes,
+    this.bodyBytes,
   });
   final int id;
   final String name;
   final String status;
   final int duration;
-  final int? frameChars;
+  final int? frameBytes;
+  final int? transferBytes;
+  final int? bodyBytes;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LoadDiagnosticRecord &&
+      id == other.id &&
+      name == other.name &&
+      status == other.status &&
+      duration == other.duration &&
+      frameBytes == other.frameBytes &&
+      transferBytes == other.transferBytes &&
+      bodyBytes == other.bodyBytes;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    name,
+    status,
+    duration,
+    frameBytes,
+    transferBytes,
+    bodyBytes,
+  );
 
   static const _names = {
     'session/list',
@@ -180,6 +246,7 @@ class LoadDiagnosticRecord {
   static const _states = {
     'waiting',
     'headers',
+    'httpBody',
     'firstFrame',
     'connected',
     'error',
@@ -205,26 +272,56 @@ class LoadDiagnosticRecord {
         duration < 0) {
       return null;
     }
-    final size = input['frameChars'];
+    int? byteCount(String key, {bool allowZero = false}) {
+      final value = input[key];
+      return value is int &&
+              value >= (allowZero ? 0 : 1) &&
+              value <= 9007199254740991
+          ? value
+          : null;
+    }
+
+    final resource =
+        status == 'httpBody' || (name == 'JS 资源' && status.startsWith('js'));
     return LoadDiagnosticRecord(
       id,
       name,
       status,
       duration,
-      frameChars:
-          name == 'session/follow' &&
-              status == 'firstFrame' &&
-              size is int &&
-              size > 0 &&
-              size <= 1073741824
-          ? size
+      frameBytes: status == 'firstFrame' ? byteCount('frameBytes') : null,
+      transferBytes: resource
+          ? byteCount('transferBytes', allowZero: true)
           : null,
+      bodyBytes: resource ? byteCount('bodyBytes') : null,
     );
   }
+
+  static String formatBytes(int bytes) {
+    final scale = bytes >= 1000000000
+        ? (1000000000, 'GB')
+        : bytes >= 1000000
+        ? (1000000, 'MB')
+        : bytes >= 1000
+        ? (1000, 'KB')
+        : (1, 'B');
+    final divisor = scale.$1;
+    final roundedFraction = ((bytes % divisor) * 100 + divisor ~/ 2) ~/ divisor;
+    final whole = bytes ~/ divisor + roundedFraction ~/ 100;
+    final fraction = (roundedFraction % 100).toString().padLeft(2, '0');
+    return '$whole.$fraction ${scale.$2}';
+  }
+
+  List<String> get sizeDetails => [
+    if (frameBytes case final bytes?) '首帧（解压后） ${formatBytes(bytes)}',
+    if (transferBytes case final bytes?) '网络传输（含响应头） ${formatBytes(bytes)}',
+    if (bodyBytes case final bytes?) '响应体（解压后） ${formatBytes(bytes)}',
+    if (status == 'firstFrame' && frameBytes == null) '首帧大小未测到',
+  ];
 
   String get stage => switch (status) {
     'waiting' => '等待中',
     'headers' => '响应头已到',
+    'httpBody' => '响应已加载',
     'firstFrame' => '首帧已到',
     'connected' => '已连接',
     'interrupted' => '中断',
