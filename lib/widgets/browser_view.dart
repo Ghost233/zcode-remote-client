@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/remote_device.dart';
 import '../services/device_store.dart';
 import '../services/keep_alive.dart';
+import 'android_remote_mux.dart';
 import 'browser_session.dart';
 import 'glass.dart';
 import 'load_diagnostics.dart';
@@ -590,6 +591,7 @@ class BrowserViewState extends State<BrowserView>
 
   @override
   void dispose() {
+    _remoteMux?.dispose();
     _store.removeListener(_onDiagnosticSettingsChanged);
     _diagnosticTimer?.cancel();
     _diagnosticSnapshot.dispose();
@@ -910,6 +912,8 @@ class BrowserViewState extends State<BrowserView>
     );
   }
 
+  AndroidRemoteMux? _remoteMux;
+
   // ---------- 构建 ----------
 
   /// 读取页面实际背景色并上报给宿主（SafeArea 露出区域同色 + 状态栏
@@ -934,17 +938,26 @@ class BrowserViewState extends State<BrowserView>
     // WebView 重建生效，切换开关时由外部重建当前会话。
     final desktopMode = store.desktopMode;
     final initialDiagnosticScript = _diagnosticsEnabled;
+    final endpoint = Uri.tryParse(widget.device.url);
+    final nativeMux =
+        Platform.isAndroid &&
+        store.keepAliveEnabled &&
+        endpoint != null &&
+        endpoint.hasAuthority &&
+        (endpoint.scheme == 'http' || endpoint.scheme == 'https');
     final content = Stack(
       children: [
         InAppWebView(
-          initialUrlRequest: URLRequest(url: WebUri(widget.device.url)),
+          initialUrlRequest: nativeMux
+              ? null
+              : URLRequest(url: WebUri(widget.device.url)),
           // 设置快照是唯一权威来源（创建时带上缩放初值；运行期改设置
           // 也改这份再下发，见 _settingsSnapshot）。
           initialSettings: _settingsSnapshot(desktopMode),
           // 组合态回车防护常驻注入；Enter 重映射（全平台，见脚本内
           // 移动端兜底逻辑）；桌面模式追加视口脚本。
           initialUserScripts: UnmodifiableListView([
-            if (initialDiagnosticScript) _diagnosticScript,
+            if (initialDiagnosticScript && !nativeMux) _diagnosticScript,
             UserScript(
               source: kImeEnterGuardScript,
               injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
@@ -984,9 +997,31 @@ class BrowserViewState extends State<BrowserView>
               ),
             ],
           ),
-          onWebViewCreated: (controller) {
+          onWebViewCreated: (controller) async {
             _controller = controller;
-            _diagnosticScriptRegistered = initialDiagnosticScript;
+            _diagnosticScriptRegistered = initialDiagnosticScript && !nativeMux;
+            if (nativeMux) {
+              final transport = AndroidRemoteMux(endpoint.origin);
+              _remoteMux = transport;
+              try {
+                await transport.install(controller);
+              } catch (_) {
+                // Unsupported engines keep using their browser transport.
+              }
+              if (!mounted || _controller != controller) return;
+              // Observe the final socket constructor, including native mux.
+              if (_diagnosticsEnabled) {
+                try {
+                  await controller.addUserScript(userScript: _diagnosticScript);
+                  _diagnosticScriptRegistered = true;
+                } catch (_) {}
+              }
+              if (!mounted || _controller != controller) return;
+              await controller.loadUrl(
+                urlRequest: URLRequest(url: WebUri(widget.device.url)),
+              );
+            }
+            if (!mounted) return;
             if (_diagnosticsEnabled || _diagnosticScriptRegistered) {
               _syncDiagnostics();
             }

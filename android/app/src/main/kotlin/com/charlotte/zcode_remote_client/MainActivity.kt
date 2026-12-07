@@ -38,7 +38,12 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
                     "stop" -> {
-                        stopService(Intent(this, KeepAliveService::class.java))
+                        // Do not demote the process while it owns a native session.
+                        if (!keepAlivePrefs.getBoolean(KEY_KEEP_ALIVE_ENABLED, true) ||
+                            !RemoteMuxTransport.hasLiveSocket()
+                        ) {
+                            stopService(Intent(this, KeepAliveService::class.java))
+                        }
                         result.success(true)
                     }
                     "setEnabled" -> {
@@ -59,6 +64,32 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
                     else -> result.notImplemented()
+                }
+            }
+        MethodChannel(engine.dartExecutor.binaryMessenger, "app/remote_mux")
+            .setMethodCallHandler { call, result ->
+                try {
+                    val reply = RemoteMuxTransport.call(
+                        call.method,
+                        call.argument<String>("owner") ?: "",
+                        call.argument<String>("id") ?: "",
+                        call.argument<String>("url"),
+                        call.argument<String>("origin"),
+                        call.argument<String>("data"),
+                        call.argument<Int>("code"),
+                    )
+                    if (call.method == "open" &&
+                        keepAlivePrefs.getBoolean(KEY_KEEP_ALIVE_ENABLED, true) &&
+                        !KeepAliveService.running
+                    ) {
+                        // Promote while the page is opening in the foreground;
+                        // relying only on onPause races Android's background-start restriction.
+                        tryStartKeepAlive()
+                    }
+                    result.success(reply)
+                } catch (_: Exception) {
+                    // 不返回可能包含远程地址或凭据的异常文本。
+                    result.error("REMOTE_MUX", "Remote mux transport failed", null)
                 }
             }
         // 内存占用查询通道（lib/services/process_memory.dart 调用）。
@@ -86,19 +117,19 @@ class MainActivity : FlutterActivity() {
         if (keepAlivePrefs.getBoolean(KEY_KEEP_ALIVE_ENABLED, true) &&
             !KeepAliveService.running
         ) {
-            try {
-                val intent = Intent(this, KeepAliveService::class.java)
-                if (Build.VERSION.SDK_INT >= 26) {
-                    startForegroundService(intent)
-                } else {
-                    startService(intent)
-                }
-            } catch (_: Exception) {
-                // 极端 ROM 在 onPause 也可能拒绝：吞掉，Dart 侧 inactive
-                // 还会补挂一次；绝不能崩在 onPause 里。
-            }
+            tryStartKeepAlive()
         }
         super.onPause()
+    }
+
+    private fun tryStartKeepAlive() {
+        try {
+            val intent = Intent(this, KeepAliveService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+            else startService(intent)
+        } catch (_: Exception) {
+            // The next lifecycle transition may retry; do not crash the page.
+        }
     }
 
     /**

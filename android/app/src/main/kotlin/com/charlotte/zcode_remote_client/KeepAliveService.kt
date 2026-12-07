@@ -10,20 +10,13 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 
-/**
- * 后台保活前台服务。
- *
- * 应用退后台时由 Dart 侧启动（回前台停止）：挂一条最低优先级的常驻
- * 通知，进程与网络因此不受 Doze/后台联网限制——ZCode 会话的 WebSocket
- * 不会断开，回到前台就不会整页刷新重连。
- *
- * 无任何后台逻辑，纯粹"占住前台服务"这个身份。
+/** Keeps the process that owns the native session transport foreground.
+ * This does not exempt the device from Android's network or power policies.
  */
 class KeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        running = true
         val nm = getSystemService(NotificationManager::class.java)
         val notification: Notification
         // 通知文案按用途：下载更新时说下载，别再显示"保持会话连接"误导。
@@ -69,6 +62,7 @@ class KeepAliveService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        running = true
         // 显式随生命周期启停，不需要被杀后自行复活。
         return START_NOT_STICKY
     }
