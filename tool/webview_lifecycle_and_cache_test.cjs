@@ -62,3 +62,32 @@ test('diagnostics can attach to the current WebView and stays above the error ov
   const section = host.slice(host.indexOf('// 主框架加载失败'));
   assert.match(section, /if \(store\.loadDiagnosticsEnabled\)[\s\S]+?DiagnosticToolbar/);
 });
+
+test('session follow reports character count without storing history and stops when disabled', () => {
+  const probe = read('lib/widgets/load_diagnostics.dart').split("r'''")[1].split("'''")[0];
+  const window = {WebSocket: class extends EventTarget { send() {} }};
+  window.top = window;
+  let now = 0;
+  const context = vm.createContext({window, URL, location: new URL('https://site.test/'),
+    document: {baseURI: 'https://site.test/'}, performance: {now: () => now, timeOrigin: 1}});
+  vm.runInContext(probe, context);
+  const socket = new window.WebSocket('wss://site.test/api/remote.mux');
+  socket.dispatchEvent(new Event('open'));
+  socket.send(JSON.stringify({type: 'open', streamId: 'test', endpoint: 'session/follow'}));
+  now = 11900;
+  const frame = JSON.stringify({type:'item',streamId:'test',value:{type:'snapshot',body:'private history'}});
+  const emit = data => {const e = new Event('message'); e.data = data; socket.dispatchEvent(e);};
+  emit(frame);
+  const last = window.__zcodeLoadDiagnostics().recent.at(-1);
+  assert.equal(last.frameChars, frame.length);
+  assert.equal(last.duration, 11900);
+  assert.doesNotMatch(JSON.stringify(last), /private history/);
+  window.__zcodeLoadDiagnosticsSetEnabled(false);
+  socket.send(JSON.stringify({type: 'open', streamId: 'test', endpoint: 'session/follow'}));
+  emit(frame);
+  assert.equal(window.__zcodeLoadDiagnostics().recent.length, 0);
+  assert.equal(window.__zcodeLoadDiagnostics().pending.length, 0);
+  vm.runInContext(probe, context);
+  socket.send(JSON.stringify({type: 'open', streamId: 'test', endpoint: 'session/follow'}));
+  assert.equal(window.__zcodeLoadDiagnostics().pending.length, 1);
+});
