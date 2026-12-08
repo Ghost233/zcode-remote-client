@@ -113,6 +113,10 @@ const kAndroidRemoteMuxScript = r'''
   // DOM lifetimes get unique IDs; old page messages cannot reuse a connection.
   const prefix = Array.from(crypto.getRandomValues(new Uint32Array(3))).join('-');
   const connections = new Map();
+  // Give WebView input/layout a turn between slices of a native batch. Socket
+  // order and contents remain untouched, including control and terminal frames.
+  const framesPerSlice = 4;
+  const sliceBudgetMs = 5;
   let next = 0;
   let fallback = false;
   function command(id, op, fields) {
@@ -135,12 +139,17 @@ const kAndroidRemoteMuxScript = r'''
       this.inflight = false;
       this.idle = 0;
       this.timer = null;
+      this.drainTimer = null;
+      this.batch = null;
+      this.offset = 0;
       connections.set(this.id, this);
       command(this.id, 'open', { url: httpUrl });
       this.poll();
     }
     poll() {
-      if (this.readyState === 3 || this.inflight || document.hidden) return;
+      if (this.readyState === 3 || this.inflight || this.batch !== null) return;
+      clearTimeout(this.timer);
+      this.timer = null;
       this.inflight = true;
       command(this.id, 'poll');
     }
@@ -176,7 +185,7 @@ const kAndroidRemoteMuxScript = r'''
     finish(item) {
       if (this.readyState === 3) return;
       const pending = this.readyState === 0;
-      clearTimeout(this.timer);
+      this.cancelDelivery();
       this.readyState = 3;
       connections.delete(this.id);
       command(this.id, 'discard');
@@ -191,10 +200,28 @@ const kAndroidRemoteMuxScript = r'''
         wasClean: item.t === 'close' && item.code !== 1006,
       }));
     }
-    accept(events) {
+    cancelDelivery() {
+      clearTimeout(this.timer);
+      clearTimeout(this.drainTimer);
+      this.timer = this.drainTimer = null;
+      this.batch = null;
+      this.offset = 0;
       this.inflight = false;
-      for (const item of events) {
-        if (this.readyState === 3) break;
+    }
+    accept(events) {
+      if (!this.inflight || this.readyState === 3) return;
+      this.inflight = false;
+      this.batch = events;
+      this.offset = 0;
+      this.drain();
+    }
+    drain() {
+      this.drainTimer = null;
+      if (this.batch === null || this.readyState === 3) return;
+      const started = performance.now();
+      const first = this.offset;
+      while (this.readyState !== 3 && this.batch !== null && this.offset < this.batch.length) {
+        const item = this.batch[this.offset++];
         if (item.t === 'open' && this.readyState === 0) {
           this.readyState = 1;
           this.extensions = item.extensions || '';
@@ -204,10 +231,21 @@ const kAndroidRemoteMuxScript = r'''
         } else if (item.t === 'close' || item.t === 'fail') {
           this.finish(item);
         }
+        if (this.offset - first >= framesPerSlice || performance.now() - started >= sliceBudgetMs) break;
       }
-      if (this.readyState === 3) return;
-      this.idle = events.length ? 0 : Math.min(this.idle + 1, 4);
-      this.timer = setTimeout(() => this.poll(), 40 + this.idle * 45);
+      if (this.readyState === 3 || this.batch === null) return;
+      if (this.offset < this.batch.length) {
+        // A timer yields without relying on requestAnimationFrame, which may
+        // not run in a hidden WebView. Android can still suspend the renderer.
+        this.drainTimer = setTimeout(() => this.drain(), 0);
+        return;
+      }
+      this.idle = this.batch.length ? 0 : Math.min(this.idle + 1, 4);
+      this.batch = null;
+      this.offset = 0;
+      this.timer = setTimeout(() => this.poll(), document.hidden
+        ? 250 + this.idle * 125
+        : 40 + this.idle * 45);
     }
   }
   for (const [name, value] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {
@@ -225,7 +263,8 @@ const kAndroidRemoteMuxScript = r'''
   window.addEventListener('pagehide', function (event) {
     if (event.persisted) return;
     for (const socket of connections.values()) {
-      clearTimeout(socket.timer);
+      socket.cancelDelivery();
+      socket.readyState = 3;
       command(socket.id, 'discard');
     }
     connections.clear();
