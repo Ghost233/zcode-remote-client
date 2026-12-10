@@ -39,6 +39,28 @@ flutter run -d macos     # 或 ios / android / windows 设备
 | macOS | 已添加 `network.client` 沙盒权限 |
 | Windows | 需要系统装有 WebView2 Runtime（Win11 一般自带） |
 
+## 本地 Apple 构建
+
+在 macOS 上从仓库根目录执行：
+
+```bash
+bash scripts/build-apple.sh ios --simulator
+FLUTTER_BIN="/path/to/flutter/bin/flutter" bash scripts/build-apple.sh macos --release
+```
+
+脚本默认使用 `PATH` 中的 `flutter`。`FLUTTER_BIN` 可指定已有 Flutter SDK 的可执行文件路径。
+平台和后续参数会传给 `flutter build`。iOS 真机包仍需在 Xcode 配置签名。
+
+如果外层沙箱阻止 Xcode 启动 SwiftPM 清单子沙箱，且本机有 Home Repo checkout，
+可用其共享入口包住同一条命令。将示例路径替换为实际 checkout 路径。
+
+```bash
+bash "/path/to/HomeRepo/scripts/with-flutter-xcode.sh" bash scripts/build-apple.sh ios --simulator
+FLUTTER_BIN="/path/to/flutter/bin/flutter" bash "/path/to/HomeRepo/scripts/with-flutter-xcode.sh" bash scripts/build-apple.sh macos --release
+```
+
+兼容选项仅作用于本次构建进程。
+
 ## 注意
 
 - 保存的地址包含 `sid`/`hash` 连接凭证，会原样存储在本机
