@@ -12,6 +12,11 @@ class AndroidRemoteMux {
   final String _owner = 'view_${++_owners}';
   static int _owners = 0;
   static const _channel = MethodChannel('app/remote_mux');
+  static final _readable = const EventChannel(
+    'app/remote_mux_readable',
+  ).receiveBroadcastStream();
+  StreamSubscription<dynamic>? _readableSubscription;
+  Future<void> Function(WebMessage)? _reply;
   Future<void> _tail = Future<void>.value();
   bool _disposed = false;
 
@@ -35,6 +40,7 @@ class AndroidRemoteMux {
           if (uri == null || !uri.hasAuthority || uri.origin != origin) return;
           final raw = message?.data;
           if (raw is! String || raw.length > 8 * 1024 * 1024) return;
+          _reply = reply.postMessage;
           _tail = _tail.then((_) => _handle(raw, reply.postMessage));
         },
       ),
@@ -46,6 +52,29 @@ class AndroidRemoteMux {
         forMainFrameOnly: true,
       ),
     );
+    if (_disposed) return;
+    _readableSubscription = _readable.listen(
+      (event) {
+        if (!_disposed && event is Map && event['owner'] == _owner) {
+          final reply = _reply;
+          if (reply != null) unawaited(_signalReadable(reply, event['id']));
+        }
+      },
+      onError: (Object _) {
+        // Periodic polling is the fallback if native notifications are absent.
+      },
+    );
+  }
+
+  Future<void> _signalReadable(
+    Future<void> Function(WebMessage) reply,
+    Object? id,
+  ) async {
+    try {
+      await reply(
+        WebMessage(data: jsonEncode({'id': id, 'readable': true})),
+      ).timeout(const Duration(seconds: 3));
+    } catch (_) {}
   }
 
   Future<void> _handle(
@@ -120,6 +149,8 @@ class AndroidRemoteMux {
 
   void dispose() {
     _disposed = true;
+    unawaited(_readableSubscription?.cancel());
+    _reply = null;
     unawaited(
       _tail.then((_) async {
         try {
@@ -143,6 +174,27 @@ const kAndroidRemoteMuxScript = r'''
   // order and contents remain untouched, including control and terminal frames.
   const framesPerSlice = 4;
   const sliceBudgetMs = 5;
+  // Chromium can throttle timers in hidden documents. Use a message task
+  // for catch-up slices, while still yielding to other WebView work.
+  const taskChannel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+  const tasks = new Map();
+  let taskId = 0;
+  if (taskChannel) taskChannel.port1.onmessage = ({data: id}) => {
+    const run = tasks.get(id);
+    tasks.delete(id);
+    run?.();
+  };
+  function scheduleSlice(run) {
+    if (!taskChannel || !document.hidden) return setTimeout(run, 0);
+    const id = ++taskId;
+    tasks.set(id, run);
+    taskChannel.port2.postMessage(id);
+    return -id;
+  }
+  function cancelSlice(id) {
+    if (id < 0) tasks.delete(-id);
+    else clearTimeout(id);
+  }
   let next = 0;
   let fallback = false;
   function command(id, op, fields) {
@@ -172,6 +224,7 @@ const kAndroidRemoteMuxScript = r'''
       this.drainTimer = null;
       this.batch = null;
       this.offset = 0;
+      this.readable = false;
       connections.set(this.id, this);
       command(this.id, 'open', { url: httpUrl });
       this.poll();
@@ -187,10 +240,17 @@ const kAndroidRemoteMuxScript = r'''
     }
     wake() {
       if (this.batch !== null) {
-        clearTimeout(this.drainTimer);
+        cancelSlice(this.drainTimer);
         this.drain();
       } else {
         this.poll(true);
+      }
+    }
+    signalReadable() {
+      this.readable = true;
+      if (!this.waiting && this.batch === null) {
+        this.readable = false;
+        this.poll();
       }
     }
     emit(event) {
@@ -245,7 +305,7 @@ const kAndroidRemoteMuxScript = r'''
     }
     cancelDelivery() {
       clearTimeout(this.timer);
-      clearTimeout(this.drainTimer);
+      cancelSlice(this.drainTimer);
       clearTimeout(this.retryTimer);
       this.timer = this.drainTimer = this.retryTimer = null;
       this.batch = null;
@@ -286,15 +346,19 @@ const kAndroidRemoteMuxScript = r'''
       }
       if (this.readyState === 3 || this.batch === null) return;
       if (this.offset < this.batch.length) {
-        // A timer yields without relying on requestAnimationFrame, which may
-        // not run in a hidden WebView. Android can still suspend the renderer.
-        this.drainTimer = setTimeout(() => this.drain(), 0);
+        this.drainTimer = scheduleSlice(() => this.drain());
         return;
       }
-      this.idle = this.batch.length ? 0 : Math.min(this.idle + 1, 4);
+      const delivered = this.batch.length > 0;
+      this.idle = delivered ? 0 : Math.min(this.idle + 1, 4);
       this.ack = Math.max(this.sequence, this.ack);
       this.batch = null;
       this.offset = 0;
+      if (this.readable || (taskChannel && document.hidden && delivered)) {
+        this.readable = false;
+        this.poll();
+        return;
+      }
       this.timer = setTimeout(() => this.poll(), document.hidden
         ? 250 + this.idle * 125
         : 40 + this.idle * 45);
@@ -308,6 +372,7 @@ const kAndroidRemoteMuxScript = r'''
       const msg = JSON.parse(event.data);
       const socket = connections.get(msg.id);
       if (msg.fatal) socket?.finish({t: 'fail', reason: 'native_bridge_failure'});
+      else if (msg.readable) socket?.signalReadable();
       else socket?.accept(msg);
     } catch (_) {}
   };

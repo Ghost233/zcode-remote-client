@@ -16,6 +16,8 @@ import java.util.concurrent.TimeUnit
  * DSH's own reconnection logic; never replay an outbound RPC.
  */
 internal object RemoteMuxTransport {
+    // A hint only; the original sequence/ACK protocol still owns delivery.
+    @Volatile var onReadable: ((String, String) -> Unit)? = null
     private val http = OkHttpClient.Builder()
         .followRedirects(false)
         .followSslRedirects(false)
@@ -99,6 +101,10 @@ internal object RemoteMuxTransport {
         private var nextSequence = 0L
         private var pending: Delivery? = null
 
+        private fun signalReadable() {
+            onReadable?.invoke(key.substringBefore(':'), key.substringAfter(':'))
+        }
+
         private data class Delivery(
             val sequence: Long,
             val events: List<Map<String, Any?>>,
@@ -120,8 +126,10 @@ internal object RemoteMuxTransport {
                     socket.cancel()
                     return
                 }
+                val wasEmpty = events.isEmpty()
                 queueChars += size
                 events.add(data)
+                if (wasEmpty) signalReadable()
             }
         }
 
@@ -130,6 +138,7 @@ internal object RemoteMuxTransport {
                 if (terminal || sockets[key] !== this) return
                 terminal = true
                 endEvent = mapOf("t" to type, "code" to code, "reason" to reason)
+                signalReadable()
             }
         }
 

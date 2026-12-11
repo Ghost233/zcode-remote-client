@@ -5,9 +5,10 @@ const {test} = require('node:test');
 
 const dart = fs.readFileSync('lib/widgets/android_remote_mux.dart', 'utf8');
 const script = dart.match(/const kAndroidRemoteMuxScript = r'''([\s\S]*?)'''/)[1];
-function fixture({isIframe = false, installed = true} = {}) {
+function fixture({isIframe = false, installed = true, messageTasks = false} = {}) {
   const commands = [];
   const timers = new Map();
+  const messages = [];
   let seq = 0, clock = 0, sequence = 0;
   const doc = new EventTarget();
   doc.hidden = false;
@@ -22,11 +23,17 @@ function fixture({isIframe = false, installed = true} = {}) {
   vm.runInNewContext(script, {
     window, document: doc, URL, EventTarget, Event, MessageEvent, CloseEvent,
     TextEncoder, DOMException, location, performance: {now: () => clock}, crypto: require('node:crypto').webcrypto,
+    MessageChannel: messageTasks ? class {
+      port1 = {};
+      port2 = {postMessage: data => messages.push(() => this.port1.onmessage({data}))};
+    } : undefined,
     setTimeout: (fn, delay = 0) => {timers.set(++seq, [clock + delay, fn]); return seq;},
     clearTimeout: id => timers.delete(id),
   });
   return {
     window, doc, BrowserSocket, commands,
+    readable: id => bridge.onmessage({data: JSON.stringify({id, readable: true})}),
+    deliverMessageTasks: () => { while (messages.length) messages.shift()(); },
     receive: (id, events, opts = {}) => {
       const last = commands.filter(c => c.id === id && c.op === 'poll').at(-1);
       bridge.onmessage({data: JSON.stringify({
@@ -44,6 +51,26 @@ function fixture({isIframe = false, installed = true} = {}) {
     },
   };
 }
+
+test('native arrivals drain and ACK while hidden with all JS timers stopped', () => {
+  const f = fixture({messageTasks:true}), s = new f.window.WebSocket('/api/remote.mux');
+  const got = [];
+  s.onmessage = e => got.push(+e.data);
+  f.receive(s.id, [{t:'open'}]);
+  f.hide(true);
+  f.readable(s.id);
+  f.receive(s.id, Array.from({length:9}, (_, i) => ({t:'message', data:String(i)})));
+  f.deliverMessageTasks();
+  assert.deepEqual(got, [0,1,2,3,4,5,6,7,8]);
+  assert.equal(f.commands.at(-1).ack, 2);
+  f.receive(s.id, [], {sequence:0});
+  f.readable(s.id);
+  f.receive(s.id, [{t:'message', data:'9'}]);
+  assert.equal(f.commands.at(-1).ack, 3);
+  assert.equal(f.doc.hidden, true);
+  assert.equal(f.commands.filter(x => x.op === 'open').length, 1);
+  assert.deepEqual(got, [0,1,2,3,4,5,6,7,8,9]);
+});
 
 test('hidden WebView continues delivering on the same connection when timers run', () => {
   const f = fixture();

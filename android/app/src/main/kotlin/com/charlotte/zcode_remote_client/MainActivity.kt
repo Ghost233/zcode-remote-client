@@ -11,6 +11,7 @@ import android.view.ViewGroup
 import android.webkit.WebView
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
@@ -18,6 +19,7 @@ class MainActivity : FlutterActivity() {
     // 后台保活通道：双向使用——Dart 调 start/stop/setEnabled/pinRenderers，
     // 原生把 onTrimMemory 内存压力事件回调给 Dart（见 onTrimMemory）。
     private var keepAliveChannel: MethodChannel? = null
+    private var muxReadableChannel: EventChannel? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
@@ -66,6 +68,22 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        muxReadableChannel = EventChannel(engine.dartExecutor.binaryMessenger, "app/remote_mux_readable")
+        muxReadableChannel?.setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
+                val signal: (String, String) -> Unit = { owner, id ->
+                    runOnUiThread {
+                        if (RemoteMuxTransport.onReadable != null) {
+                            sink.success(mapOf("owner" to owner, "id" to id))
+                        }
+                    }
+                }
+                RemoteMuxTransport.onReadable = signal
+            }
+            override fun onCancel(arguments: Any?) {
+                RemoteMuxTransport.onReadable = null
+            }
+        })
         MethodChannel(engine.dartExecutor.binaryMessenger, "app/remote_mux")
             .setMethodCallHandler { call, result ->
                 try {
@@ -103,6 +121,13 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        muxReadableChannel?.setStreamHandler(null)
+        muxReadableChannel = null
+        RemoteMuxTransport.onReadable = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     /**
