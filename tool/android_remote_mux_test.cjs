@@ -228,3 +228,47 @@ test('pagehide discards old socket, and a delayed bridge reply cannot reach its 
   assert.deepEqual(got,['new']);
   assert.notEqual(newer.id,old.id);
 });
+
+test('hidden renderer recovers an outstanding lost poll on another readable notification without timers', () => {
+  const f = fixture({messageTasks:true}), s = new f.window.WebSocket('/api/remote.mux');
+  const got = [];
+  s.onmessage = e => got.push(e.data);
+  f.receive(s.id, [{t:'open'}]);
+  f.hide(true);
+  f.readable(s.id);
+  const lost = f.commands.at(-1);
+  assert.equal(lost.op, 'poll');
+  f.readable(s.id);
+  f.readable(s.id);
+  f.deliverMessageTasks();
+  const recovered = f.commands.at(-1);
+  assert.equal(recovered.request, lost.request + 1);
+  assert.equal(recovered.ack, lost.ack);
+  f.readable(s.id);
+  f.deliverMessageTasks();
+  assert.equal(f.commands.at(-1).request, recovered.request);
+  f.receive(s.id, [{t:'message', data:'first'}], {request:lost.request, sequence:2});
+  f.receive(s.id, [{t:'message', data:'first'}], {request:recovered.request, sequence:2});
+  f.receive(s.id, [{t:'message', data:'second'}], {sequence:3});
+  assert.deepEqual(got, ['first', 'second']);
+  assert.equal(f.commands.filter(c=>c.op==='open').length, 1);
+});
+
+test('foreground keeps polling native batches immediately while real data is flowing', () => {
+  const f = fixture({messageTasks:true}), s = new f.window.WebSocket('/api/remote.mux');
+  const got=[];
+  s.onmessage=e=>got.push(e.data);
+  f.receive(s.id,[{t:'open'}]);
+  f.readable(s.id);
+  const initial=f.commands.at(-1);
+  f.receive(s.id,[{t:'message',data:'one'}],{sequence:2});
+  assert.equal(f.commands.at(-1).request, initial.request+1);
+  assert.equal(f.commands.at(-1).ack,2);
+  f.receive(s.id,[{t:'message',data:'two'}],{sequence:3});
+  assert.equal(f.commands.at(-1).ack,3);
+  const after=f.commands.length;
+  f.receive(s.id,[],{sequence:0});
+  assert.equal(f.commands.length,after, 'idle poll still backs off');
+  assert.deepEqual(got,['one','two']);
+  assert.equal(f.commands.filter(c=>c.op==='open').length,1);
+});

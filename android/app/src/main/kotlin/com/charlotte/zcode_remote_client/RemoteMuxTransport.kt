@@ -8,7 +8,11 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import java.io.EOFException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 /**
  * Owns the physical DSH socket outside the WebView. Only the same-origin
@@ -17,6 +21,7 @@ import java.util.concurrent.TimeUnit
  */
 internal object RemoteMuxTransport {
     // A hint only; the original sequence/ACK protocol still owns delivery.
+    @Volatile var activityStopped = false
     @Volatile var onReadable: ((String, String) -> Unit)? = null
     private val http = OkHttpClient.Builder()
         .followRedirects(false)
@@ -117,12 +122,16 @@ internal object RemoteMuxTransport {
             synchronized(RemoteMuxTransport) {
                 if (terminal || sockets[key] !== this) return
                 val retained = pending
-                if (size > MAX_QUEUE_CHARS - queueChars - (retained?.chars ?: 0) ||
-                    events.size + (retained?.events?.size ?: 0) >= MAX_EVENTS
-                ) {
+                val overflow = when {
+                    size > MAX_QUEUE_CHARS -> "native_queue_frame_limit"
+                    size > MAX_QUEUE_CHARS - queueChars - (retained?.chars ?: 0) -> "native_queue_chars_limit"
+                    events.size + (retained?.events?.size ?: 0) >= MAX_EVENTS -> "native_queue_events_limit"
+                    else -> null
+                }
+                if (overflow != null) {
                     events.clear()
                     queueChars = 0
-                    finish("fail", reason = "native_queue_limit")
+                    finish("fail", reason = overflow)
                     socket.cancel()
                     return
                 }
@@ -137,7 +146,11 @@ internal object RemoteMuxTransport {
             synchronized(RemoteMuxTransport) {
                 if (terminal || sockets[key] !== this) return
                 terminal = true
-                endEvent = mapOf("t" to type, "code" to code, "reason" to reason)
+                endEvent = mapOf(
+                    "t" to type, "code" to code, "reason" to reason,
+                    "nativeTerminalMs" to System.currentTimeMillis(),
+                    "nativeWasBackground" to activityStopped,
+                )
                 signalReadable()
             }
         }
@@ -167,7 +180,11 @@ internal object RemoteMuxTransport {
             add(mapOf("t" to "open", "extensions" to response.header("Sec-WebSocket-Extensions", "")))
 
         override fun onMessage(webSocket: WebSocket, text: String) =
-            add(mapOf("t" to "message", "data" to text), text.length)
+            add(mapOf(
+                "t" to "message", "data" to text,
+                "nativeArrivalMs" to System.currentTimeMillis(),
+                "nativeWasBackground" to activityStopped,
+            ), text.length)
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             // The Station mux carries JSON text; fail visibly if this changes.
@@ -182,7 +199,16 @@ internal object RemoteMuxTransport {
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) =
             finish("close", code, reason)
 
+        // Expose only a fixed category, never exception text, URL, headers or payloads.
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
-            finish("fail", reason = "native_socket_failure")
+            finish("fail", reason = when (t) {
+                is SocketTimeoutException -> if (t.message?.startsWith("sent ping but didn't receive pong") == true) {
+                    "native_socket_keepalive_timeout"
+                } else "native_socket_timeout"
+                is SSLException -> "native_socket_tls"
+                is EOFException -> "native_socket_eof"
+                is SocketException -> "native_socket_io"
+                else -> "native_socket_failure"
+            })
     }
 }

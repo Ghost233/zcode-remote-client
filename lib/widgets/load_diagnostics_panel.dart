@@ -110,7 +110,14 @@ class DiagnosticDetail extends StatelessWidget {
             for (final r in state.connection)
               ListTile(
                 dense: true,
-                title: Text('${r.name} · ${r.stage}'),
+                title: Text(
+                  r.muxEpoch == null
+                      ? '${r.name} · ${r.stage}'
+                      : '${r.name} #${r.muxEpoch} · ${r.stage}',
+                ),
+                subtitle: r.muxDeliveryMs == null
+                    ? null
+                    : Text('原生事件到交给网页：${r.muxDeliveryMs} ms'),
                 trailing: Text(r.elapsed),
               ),
           ],

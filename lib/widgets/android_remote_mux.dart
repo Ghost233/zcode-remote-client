@@ -12,9 +12,8 @@ class AndroidRemoteMux {
   final String _owner = 'view_${++_owners}';
   static int _owners = 0;
   static const _channel = MethodChannel('app/remote_mux');
-  static final _readable = const EventChannel(
-    'app/remote_mux_readable',
-  ).receiveBroadcastStream();
+  static final _readable = const EventChannel('app/remote_mux_readable')
+      .receiveBroadcastStream();
   StreamSubscription<dynamic>? _readableSubscription;
   Future<void> Function(WebMessage)? _reply;
   Future<void> _tail = Future<void>.value();
@@ -71,9 +70,8 @@ class AndroidRemoteMux {
     Object? id,
   ) async {
     try {
-      await reply(
-        WebMessage(data: jsonEncode({'id': id, 'readable': true})),
-      ).timeout(const Duration(seconds: 3));
+      await reply(WebMessage(data: jsonEncode({'id': id, 'readable': true})))
+          .timeout(const Duration(seconds: 3));
     } catch (_) {}
   }
 
@@ -216,6 +214,8 @@ const kAndroidRemoteMuxScript = r'''
       this.bufferedAmount = 0;
       this.request = 0;
       this.waiting = 0;
+      this.retryOf = 0;
+      this.readableRetry = null;
       this.ack = 0;
       this.sequence = 0;
       this.idle = 0;
@@ -229,11 +229,12 @@ const kAndroidRemoteMuxScript = r'''
       command(this.id, 'open', { url: httpUrl });
       this.poll();
     }
-    poll(force = false) {
+    poll(force = false, retryOf = 0) {
       if (this.readyState === 3 || this.batch !== null || (this.waiting && !force)) return;
       clearTimeout(this.timer);
       clearTimeout(this.retryTimer);
       this.timer = null;
+      this.retryOf = retryOf;
       this.waiting = ++this.request;
       command(this.id, 'poll', { request: this.waiting, ack: this.ack });
       this.retryTimer = setTimeout(() => this.poll(true), document.hidden ? 4000 : 1500);
@@ -251,6 +252,17 @@ const kAndroidRemoteMuxScript = r'''
       if (!this.waiting && this.batch === null) {
         this.readable = false;
         this.poll();
+      } else if (document.hidden && taskChannel && this.waiting && !this.retryOf && this.readableRetry === null) {
+        // A follow-up native arrival can rescue a lost poll reply even when
+        // hidden document timers are throttled. Coalesce to one retry and
+        // continue accepting the original reply if it arrives first.
+        const waiting = this.waiting;
+        this.readableRetry = scheduleSlice(() => {
+          this.readableRetry = null;
+          if (document.hidden && this.waiting === waiting && this.batch === null) {
+            this.poll(true, waiting);
+          }
+        });
       }
     }
     emit(event) {
@@ -307,19 +319,26 @@ const kAndroidRemoteMuxScript = r'''
       clearTimeout(this.timer);
       cancelSlice(this.drainTimer);
       clearTimeout(this.retryTimer);
+      if (this.readableRetry !== null) cancelSlice(this.readableRetry);
+      this.readableRetry = null;
+      this.retryOf = 0;
       this.timer = this.drainTimer = this.retryTimer = null;
       this.batch = null;
       this.offset = 0;
       this.waiting = 0;
     }
     accept(message) {
-      if (this.readyState === 3 || !this.waiting || this.waiting !== message.request) return;
+      if (this.readyState === 3 || !this.waiting ||
+          (this.waiting !== message.request && this.retryOf !== message.request)) return;
       if (message.retry) return; // Retry the same unacknowledged batch, never a send.
       const packet = message.batch;
       if (!packet || !Array.isArray(packet.events) || !Number.isSafeInteger(packet.sequence)) return;
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
       this.waiting = 0;
+      this.retryOf = 0;
+      if (this.readableRetry !== null) cancelSlice(this.readableRetry);
+      this.readableRetry = null;
       this.sequence = packet.sequence;
       // A lost acknowledgement may replay a batch from native, not to the page.
       this.batch = this.sequence > 0 && this.sequence <= this.ack ? [] : packet.events;
@@ -339,7 +358,15 @@ const kAndroidRemoteMuxScript = r'''
           this.emit(new Event('open'));
         } else if (item.t === 'message' && this.readyState === 1) {
           this.emit(new MessageEvent('message', { data: item.data, origin: location.origin }));
+          try {
+            window.__zcodeDiagnosticMuxDelivery?.(
+              this, item.nativeArrivalMs, item.nativeWasBackground, document.hidden === true);
+          } catch (_) {} // Diagnostics must not break delivery or acknowledgement.
         } else if (item.t === 'close' || item.t === 'fail') {
+          try {
+            window.__zcodeDiagnosticMuxDelivery?.(
+              this, item.nativeTerminalMs, item.nativeWasBackground, document.hidden === true, true);
+          } catch (_) {}
           this.finish(item);
         }
         if (this.offset - first >= framesPerSlice || performance.now() - started >= sliceBudgetMs) break;
@@ -350,11 +377,13 @@ const kAndroidRemoteMuxScript = r'''
         return;
       }
       const delivered = this.batch.length > 0;
+      const liveData = delivered && this.batch.some(item => item.t === 'message');
       this.idle = delivered ? 0 : Math.min(this.idle + 1, 4);
       this.ack = Math.max(this.sequence, this.ack);
       this.batch = null;
       this.offset = 0;
-      if (this.readable || (taskChannel && document.hidden && delivered)) {
+      // Pull the next live batch without the idle delay, including on resume.
+      if (this.readable || (taskChannel && (liveData || (document.hidden && delivered)))) {
         this.readable = false;
         this.poll();
         return;

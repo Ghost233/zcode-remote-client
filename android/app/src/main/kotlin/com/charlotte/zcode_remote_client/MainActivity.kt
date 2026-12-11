@@ -139,6 +139,16 @@ class MainActivity : FlutterActivity() {
      * 按需刷新。瞬态 onPause（权限弹窗等）会闪挂一下，Dart 侧
      * resumed 即撤。撤回的通知停掉无启动限制，留给 Dart 即可。
      */
+    override fun onStart() {
+        super.onStart()
+        RemoteMuxTransport.activityStopped = false
+    }
+
+    override fun onStop() {
+        RemoteMuxTransport.activityStopped = true
+        super.onStop()
+    }
+
     override fun onPause() {
         if (keepAlivePrefs.getBoolean(KEY_KEEP_ALIVE_ENABLED, true) &&
             !KeepAliveService.running

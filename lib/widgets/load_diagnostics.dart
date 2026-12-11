@@ -21,7 +21,8 @@ const loadDiagnosticsScript = r'''
   const labels = new Set(['session/list', 'session/modelCatalog',
     'session/follow', 'workspace/follow', 'session/events', 'session/page']);
   const pending = new Map(), recent = [], connection = [];
-  let seq = 0;
+  let seq = 0, socketSeq = 0;
+  const socketInfo = new WeakMap();
   const ms = () => Math.round(performance.now());
   const begin = name => {
     if (!active || pending.size >= 64) return null;
@@ -34,10 +35,28 @@ const loadDiagnosticsScript = r'''
     recent.push(value);
     if (recent.length > 40) recent.shift();
   };
-  const trace = (name, status) => {
+  const trace = (name, status, details) => {
     if (!active) return;
-    connection.push({id: ++seq, name, status, duration: ms()});
+    connection.push({id: ++seq, name, status, duration: ms(), ...details});
     if (connection.length > 14) connection.shift();
+  };
+  // Only small numeric samples from the native bridge; no URL, protocol IDs or frame data.
+  window.__zcodeDiagnosticMuxDelivery = (socket, arrived, nativeBackground, pageHidden, terminal) => {
+    const info = socketInfo.get(socket);
+    if (!active || !info || !Number.isSafeInteger(arrived) || arrived <= 0 ||
+        typeof nativeBackground !== 'boolean') return;
+    const status = terminal === true
+      ? (nativeBackground ? 'muxBackgroundTerminal' : 'muxForegroundTerminal')
+      : nativeBackground
+        ? (pageHidden ? 'muxBackgroundDelivered' : 'muxBackgroundQueued')
+        : (pageHidden ? 'muxHiddenDelivery' : 'muxForegroundDelivered');
+    if (info.status === status && info.epoch === epoch) return;
+    info.status = status;
+    info.epoch = epoch;
+    const age = Date.now() - arrived;
+    const details = {muxEpoch: info.number};
+    if (Number.isSafeInteger(age) && age >= 0 && age <= 86400000) details.muxDeliveryMs = age;
+    trace('WebSocket', status, details);
   };
   window.addEventListener?.('online', () => trace('网页网络状态', 'browserOnline'), true);
   window.addEventListener?.('offline', () => trace('网页网络状态', 'browserOffline'), true);
@@ -148,10 +167,12 @@ const loadDiagnosticsScript = r'''
     if (!active || !/\/api\/remote\.mux$/.test(pathOf(args[0]))) return socket;
     const streams = new Map(), originalSend = socket.send;
     const handshake = begin('WebSocket');
-    trace('WebSocket', window.__zcodeIsNativeMux?.(socket) ? 'nativeOpening' : 'browserOpening');
+    const diagnosticId = {muxEpoch: ++socketSeq};
+    socketInfo.set(socket, {number: diagnosticId.muxEpoch});
+    trace('WebSocket', window.__zcodeIsNativeMux?.(socket) ? 'nativeOpening' : 'browserOpening', diagnosticId);
     socket.addEventListener('open', () => {
       end(handshake, 'connected');
-      trace('WebSocket', 'connected');
+      trace('WebSocket', 'connected', diagnosticId);
     }, {once: true});
     const finish = () => {
       end(handshake, 'error');
@@ -163,6 +184,14 @@ const loadDiagnosticsScript = r'''
       if (!active) return;
       const allowed = {
         native_queue_limit: 'muxQueueLimit',
+        native_queue_frame_limit: 'muxFrameLimit',
+        native_queue_chars_limit: 'muxByteLimit',
+        native_queue_events_limit: 'muxEventLimit',
+        native_socket_keepalive_timeout: 'muxKeepAliveTimeout',
+        native_socket_timeout: 'muxTransportTimeout',
+        native_socket_tls: 'muxTransportTls',
+        native_socket_eof: 'muxTransportEof',
+        native_socket_io: 'muxTransportIo',
         native_connection_gone: 'muxConnectionGone',
         native_socket_failure: 'muxSocketFailure',
         native_bridge_failure: 'muxBridgeFailure',
@@ -170,7 +199,7 @@ const loadDiagnosticsScript = r'''
       };
       const status = Object.prototype.hasOwnProperty.call(allowed, event.reason)
         ? allowed[event.reason] : 'muxClosed';
-      trace('WebSocket', status);
+      trace('WebSocket', status, diagnosticId);
       record({id: ++seq, name: 'WebSocket', status, duration: 0});
     }, {once: true});
     socket.addEventListener('error', finish, {once: true});
@@ -235,6 +264,8 @@ class LoadDiagnosticRecord {
     this.frameBytes,
     this.transferBytes,
     this.bodyBytes,
+    this.muxEpoch,
+    this.muxDeliveryMs,
   });
   final int id;
   final String name;
@@ -243,6 +274,8 @@ class LoadDiagnosticRecord {
   final int? frameBytes;
   final int? transferBytes;
   final int? bodyBytes;
+  final int? muxEpoch;
+  final int? muxDeliveryMs;
 
   @override
   bool operator ==(Object other) =>
@@ -253,7 +286,9 @@ class LoadDiagnosticRecord {
       duration == other.duration &&
       frameBytes == other.frameBytes &&
       transferBytes == other.transferBytes &&
-      bodyBytes == other.bodyBytes;
+      bodyBytes == other.bodyBytes &&
+      muxEpoch == other.muxEpoch &&
+      muxDeliveryMs == other.muxDeliveryMs;
 
   @override
   int get hashCode => Object.hash(
@@ -264,6 +299,8 @@ class LoadDiagnosticRecord {
     frameBytes,
     transferBytes,
     bodyBytes,
+    muxEpoch,
+    muxDeliveryMs,
   );
 
   static const _names = {
@@ -288,6 +325,14 @@ class LoadDiagnosticRecord {
     'error',
     'interrupted',
     'muxQueueLimit',
+    'muxFrameLimit',
+    'muxByteLimit',
+    'muxEventLimit',
+    'muxKeepAliveTimeout',
+    'muxTransportTimeout',
+    'muxTransportTls',
+    'muxTransportEof',
+    'muxTransportIo',
     'muxConnectionGone',
     'muxSocketFailure',
     'muxBridgeFailure',
@@ -302,6 +347,12 @@ class LoadDiagnosticRecord {
     'pageLeft',
     'nativeOpening',
     'browserOpening',
+    'muxBackgroundTerminal',
+    'muxForegroundTerminal',
+    'muxBackgroundDelivered',
+    'muxBackgroundQueued',
+    'muxHiddenDelivery',
+    'muxForegroundDelivered',
   };
 
   static LoadDiagnosticRecord? parse(Object? input) {
@@ -341,6 +392,10 @@ class LoadDiagnosticRecord {
           ? byteCount('transferBytes', allowZero: true)
           : null,
       bodyBytes: resource ? byteCount('bodyBytes') : null,
+      muxEpoch: name == 'WebSocket' ? byteCount('muxEpoch') : null,
+      muxDeliveryMs: name == 'WebSocket'
+          ? byteCount('muxDeliveryMs', allowZero: true)
+          : null,
     );
   }
 
@@ -374,6 +429,14 @@ class LoadDiagnosticRecord {
     'connected' => '已连接',
     'interrupted' => '中断',
     'muxQueueLimit' => '后台帧积压超限',
+    'muxFrameLimit' => '单帧超过接收上限',
+    'muxByteLimit' => '未确认帧累计大小超限',
+    'muxEventLimit' => '未确认帧数超限',
+    'muxKeepAliveTimeout' => '原生心跳未收到 Pong',
+    'muxTransportTimeout' => '原生连接超时',
+    'muxTransportTls' => '原生 TLS 连接异常',
+    'muxTransportEof' => '原生连接读到 EOF',
+    'muxTransportIo' => '原生连接读写中断',
     'muxConnectionGone' => '原生连接已不存在',
     'muxSocketFailure' => '原生连接中断',
     'muxBridgeFailure' => '页面与原生桥接失败',
@@ -385,6 +448,12 @@ class LoadDiagnosticRecord {
     'pageLeft' => '网页离开当前文档',
     'nativeOpening' => '正在打开 Android 原生连接',
     'browserOpening' => '正在打开 WebView 连接',
+    'muxBackgroundTerminal' => '原生连接在后台结束',
+    'muxForegroundTerminal' => '原生连接在前台结束',
+    'muxBackgroundDelivered' => '后台收到，后台交给网页',
+    'muxBackgroundQueued' => '后台收到，回前台才交给网页',
+    'muxHiddenDelivery' => '进入后台前收到，隐藏时交给网页',
+    'muxForegroundDelivered' => '前台收到并交给网页',
     'jsLocal' => '未产生网络传输',
     'jsValidated' => '304 缓存校验',
     'jsTransferred' => '有网络传输',
