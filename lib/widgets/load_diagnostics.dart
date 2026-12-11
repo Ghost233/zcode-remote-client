@@ -15,11 +15,12 @@ const loadDiagnosticsScript = r'''
       epoch++;
       pending.clear();
       recent.length = 0;
+      connection.length = 0;
     }
   };
   const labels = new Set(['session/list', 'session/modelCatalog',
     'session/follow', 'workspace/follow', 'session/events', 'session/page']);
-  const pending = new Map(), recent = [];
+  const pending = new Map(), recent = [], connection = [];
   let seq = 0;
   const ms = () => Math.round(performance.now());
   const begin = name => {
@@ -33,6 +34,17 @@ const loadDiagnosticsScript = r'''
     recent.push(value);
     if (recent.length > 40) recent.shift();
   };
+  const trace = (name, status) => {
+    if (!active) return;
+    connection.push({id: ++seq, name, status, duration: ms()});
+    if (connection.length > 14) connection.shift();
+  };
+  window.addEventListener?.('online', () => trace('网页网络状态', 'browserOnline'), true);
+  window.addEventListener?.('offline', () => trace('网页网络状态', 'browserOffline'), true);
+  document.addEventListener?.('visibilitychange', () => {
+    trace('网页可见性', document.hidden ? 'pageHidden' : 'pageVisible');
+  }, true);
+  window.addEventListener?.('pagehide', () => trace('网页可见性', 'pageLeft'), true);
   const end = (id, status) => {
     const r = pending.get(id);
     if (!r) return;
@@ -46,7 +58,8 @@ const loadDiagnosticsScript = r'''
     pending: [...pending.values()].map(r => ({
       id: r.id, name: r.name, duration: ms() - r.start, status: 'waiting'
     })),
-    recent: recent.slice()
+    recent: recent.slice(),
+    connection: connection.slice(),
   });
   function pathOf(input) {
     try {
@@ -135,7 +148,11 @@ const loadDiagnosticsScript = r'''
     if (!active || !/\/api\/remote\.mux$/.test(pathOf(args[0]))) return socket;
     const streams = new Map(), originalSend = socket.send;
     const handshake = begin('WebSocket');
-    socket.addEventListener('open', () => end(handshake, 'connected'), {once: true});
+    trace('WebSocket', window.__zcodeIsNativeMux?.(socket) ? 'nativeOpening' : 'browserOpening');
+    socket.addEventListener('open', () => {
+      end(handshake, 'connected');
+      trace('WebSocket', 'connected');
+    }, {once: true});
     const finish = () => {
       end(handshake, 'error');
       streams.forEach(r => end(r.id, 'interrupted'));
@@ -153,6 +170,7 @@ const loadDiagnosticsScript = r'''
       };
       const status = Object.prototype.hasOwnProperty.call(allowed, event.reason)
         ? allowed[event.reason] : 'muxClosed';
+      trace('WebSocket', status);
       record({id: ++seq, name: 'WebSocket', status, duration: 0});
     }, {once: true});
     socket.addEventListener('error', finish, {once: true});
@@ -196,7 +214,10 @@ const loadDiagnosticsScript = r'''
       const watched = streams.get(m[2]);
       if (watched.readyGate && m[1] === 'item' &&
           !/^\s*,\s*"value"\s*:\s*\{\s*"type"\s*:\s*"ready"/.test(data.slice(m[0].length, m[0].length + 96))) return;
-      const result = end(watched.id, m[1] === 'item' ? (watched.readyGate ? 'connected' : 'firstFrame') : (m[1] === 'error' ? 'error' : 'interrupted'));
+        if (watched.readyGate) {
+          trace('DSH 连接就绪', m[1] === 'item' ? 'connected' : 'interrupted');
+        }
+        const result = end(watched.id, m[1] === 'item' ? (watched.readyGate ? 'connected' : 'firstFrame') : (m[1] === 'error' ? 'error' : 'interrupted'));
       if (m[1] === 'item' && !watched.readyGate) frameSize(data, result);
       streams.delete(m[2]);
     });
@@ -255,6 +276,8 @@ class LoadDiagnosticRecord {
     'WebSocket',
     'DSH 连接就绪',
     'JS 资源',
+    '网页网络状态',
+    '网页可见性',
   };
   static const _states = {
     'waiting',
@@ -272,6 +295,13 @@ class LoadDiagnosticRecord {
     'jsLocal',
     'jsValidated',
     'jsTransferred',
+    'browserOnline',
+    'browserOffline',
+    'pageHidden',
+    'pageVisible',
+    'pageLeft',
+    'nativeOpening',
+    'browserOpening',
   };
 
   static LoadDiagnosticRecord? parse(Object? input) {
@@ -348,6 +378,13 @@ class LoadDiagnosticRecord {
     'muxSocketFailure' => '原生连接中断',
     'muxBridgeFailure' => '页面与原生桥接失败',
     'muxClosed' => '连接已关闭',
+    'browserOnline' => '网页收到上线事件',
+    'browserOffline' => '网页收到离线事件',
+    'pageHidden' => '网页进入后台',
+    'pageVisible' => '网页回到前台',
+    'pageLeft' => '网页离开当前文档',
+    'nativeOpening' => '正在打开 Android 原生连接',
+    'browserOpening' => '正在打开 WebView 连接',
     'jsLocal' => '未产生网络传输',
     'jsValidated' => '304 缓存校验',
     'jsTransferred' => '有网络传输',

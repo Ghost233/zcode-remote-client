@@ -469,17 +469,20 @@ class BrowserViewState extends State<BrowserView>
       final waiting = records(value['pending'])
         ..sort((a, b) => b.duration.compareTo(a.duration));
       final recent = records(value['recent']).reversed.toList();
+      final connection = records(value['connection']).reversed.toList();
       final previous = _diagnosticSnapshot.value;
       if (previous.attached &&
           waiting.isEmpty &&
           previous.waiting.isEmpty &&
-          listEquals(recent, previous.recent)) {
+          listEquals(recent, previous.recent) &&
+          listEquals(connection, previous.connection)) {
         return;
       }
       _diagnosticSnapshot.value = DiagnosticSnapshot(
         attached: true,
         waiting: waiting,
         recent: recent,
+        connection: connection,
       );
     } catch (_) {
       // Platform views can briefly be inaccessible during navigation.

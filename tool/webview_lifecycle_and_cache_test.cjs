@@ -69,6 +69,35 @@ test('diagnostics can attach to the current WebView and reserves its own layout 
   assert.doesNotMatch(section, /Positioned\(\s*left: 0,\s*right: 0,\s*top: 0,\s*child: DiagnosticToolbar/);
 });
 
+test('connection timeline survives request noise and records only approved events', () => {
+  const probe = read('lib/widgets/load_diagnostics.dart').split("r'''")[1].split("'''")[0];
+  const window = new EventTarget(), document = new EventTarget();
+  window.top = window;
+  window.WebSocket = class extends EventTarget { send() {} };
+  window.__zcodeIsNativeMux = () => true;
+  document.baseURI = 'https://site.test/';
+  let now = 0, emit;
+  vm.runInNewContext(probe, {window, document, URL,
+    location: new URL(document.baseURI), performance: {now: () => now, timeOrigin: 8},
+    PerformanceObserver: class { constructor(fn) { emit = fn; } observe() {} }});
+  const s = new window.WebSocket('wss://site.test/api/remote.mux?token=hidden');
+  s.dispatchEvent(new Event('open'));
+  now = 10000; document.hidden = true; document.dispatchEvent(new Event('visibilitychange'));
+  now = 10100; window.dispatchEvent(new Event('offline'));
+  const e = new Event('close'); e.reason = 'private url or text'; s.dispatchEvent(e);
+  emit({getEntries: () => Array.from({length: 55}, () => ({
+    name: 'https://site.test/app.js', duration: 12, transferSize: 2, decodedBodySize: 5,
+  }))});
+  const x = JSON.parse(JSON.stringify(window.__zcodeLoadDiagnostics()));
+  assert.deepEqual(x.connection.map(y => y.status),
+    ['nativeOpening', 'connected', 'pageHidden', 'browserOffline', 'muxClosed']);
+  assert.equal(x.connection[3].duration, 10100);
+  assert.equal(x.recent.length, 40);
+  assert.doesNotMatch(JSON.stringify(x), /token|private url/);
+  window.__zcodeLoadDiagnosticsSetEnabled(false);
+  assert.equal(window.__zcodeLoadDiagnostics().connection.length, 0);
+});
+
 test('session follow reports UTF-8 bytes without storing history and stops when disabled', () => {
   const probe = read('lib/widgets/load_diagnostics.dart').split("r'''")[1].split("'''")[0];
   const window = {WebSocket: class extends EventTarget { send() {} }};

@@ -364,6 +364,7 @@ const kAndroidRemoteMuxScript = r'''
         : 40 + this.idle * 45);
     }
   }
+  window.__zcodeIsNativeMux = value => value instanceof Socket;
   for (const [name, value] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {
     Object.defineProperty(Socket.prototype, name, { value });
   }

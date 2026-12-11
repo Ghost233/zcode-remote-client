@@ -9,10 +9,12 @@ class DiagnosticSnapshot {
     this.attached = false,
     this.waiting = const [],
     this.recent = const [],
+    this.connection = const [],
   });
   final bool attached;
   final List<LoadDiagnosticRecord> waiting;
   final List<LoadDiagnosticRecord> recent;
+  final List<LoadDiagnosticRecord> connection;
 }
 
 /// Keep a fixed child position so toggling diagnostics resizes rather than
@@ -103,6 +105,15 @@ class DiagnosticDetail extends StatelessWidget {
           const Text('加载诊断 · 本页最近记录'),
           const Text('开启前的请求可能漏记。要诊断冷启动，可保持开关开启后重新打开网页。'),
           const Text('只显示可识别的请求。首帧已到不代表历史已渲染。'),
+          if (state.connection.isNotEmpty) ...[
+            const ListTile(title: Text('连接时间线（最新在上）')),
+            for (final r in state.connection)
+              ListTile(
+                dense: true,
+                title: Text('${r.name} · ${r.stage}'),
+                trailing: Text(r.elapsed),
+              ),
+          ],
           if (state.waiting.isEmpty && state.recent.isEmpty)
             ListTile(title: Text(state.attached ? '暂无可识别请求' : '正在连接当前网页…')),
           for (final r in [...state.waiting, ...state.recent])
