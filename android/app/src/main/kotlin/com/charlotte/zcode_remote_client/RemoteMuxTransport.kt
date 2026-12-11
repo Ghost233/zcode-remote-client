@@ -32,7 +32,7 @@ internal object RemoteMuxTransport {
 
     @Synchronized
     fun call(op: String, owner: String, id: String, rawUrl: String?,
-             origin: String?, value: String?, code: Int?): Any? {
+             origin: String?, value: String?, code: Int?, ack: Long?): Any? {
         require(ids.matches(owner))
         if (op == "dispose") {
             sockets.keys.filter { it.startsWith("$owner:") }.forEach { key ->
@@ -64,7 +64,7 @@ internal object RemoteMuxTransport {
             return null
         }
         val connection = sockets[key] ?: return if (op == "poll") {
-            listOf(mapOf("t" to "fail"))
+            mapOf("sequence" to 0L, "events" to listOf(mapOf("t" to "fail", "reason" to "native_connection_gone")))
         } else null
         return when (op) {
             "send" -> {
@@ -85,7 +85,7 @@ internal object RemoteMuxTransport {
                 connection.socket.cancel()
                 null
             }
-            "poll" -> connection.poll()
+            "poll" -> connection.poll(ack ?: 0L)
             else -> error("Unknown operation")
         }
     }
@@ -96,14 +96,27 @@ internal object RemoteMuxTransport {
         var queueChars = 0
         var terminal = false
         private var endEvent: Map<String, Any?>? = null
+        private var nextSequence = 0L
+        private var pending: Delivery? = null
+
+        private data class Delivery(
+            val sequence: Long,
+            val events: List<Map<String, Any?>>,
+            val chars: Int,
+        ) {
+            fun wire() = mapOf("sequence" to sequence, "events" to events)
+        }
 
         fun add(data: Map<String, Any?>, size: Int = 0) {
             synchronized(RemoteMuxTransport) {
                 if (terminal || sockets[key] !== this) return
-                if (size > MAX_QUEUE_CHARS - queueChars || events.size >= MAX_EVENTS) {
+                val retained = pending
+                if (size > MAX_QUEUE_CHARS - queueChars - (retained?.chars ?: 0) ||
+                    events.size + (retained?.events?.size ?: 0) >= MAX_EVENTS
+                ) {
                     events.clear()
                     queueChars = 0
-                    finish("fail")
+                    finish("fail", reason = "native_queue_limit")
                     socket.cancel()
                     return
                 }
@@ -120,7 +133,10 @@ internal object RemoteMuxTransport {
             }
         }
 
-        fun poll(): List<Map<String, Any?>> {
+        fun poll(ack: Long): Map<String, Any> {
+            // A polled batch is still undelivered until the page confirms it.
+            // Suspension can lose a MethodChannel-to-WebView callback.
+            pending?.let { if (ack == it.sequence) pending = null else return it.wire() }
             val result = mutableListOf<Map<String, Any?>>()
             // Bound each hop; a single large history snapshot is permitted.
             var chars = 0
@@ -132,9 +148,10 @@ internal object RemoteMuxTransport {
             queueChars -= chars
             if (events.isEmpty() && terminal) {
                 endEvent?.let(result::add)
-                sockets.remove(key)
+                endEvent = null
             }
-            return result
+            if (result.isEmpty()) return mapOf("sequence" to 0L, "events" to result)
+            return Delivery(++nextSequence, result, chars).also { pending = it }.wire()
         }
 
         override fun onOpen(webSocket: WebSocket, response: Response) =
@@ -145,7 +162,7 @@ internal object RemoteMuxTransport {
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             // The Station mux carries JSON text; fail visibly if this changes.
-            finish("fail")
+            finish("fail", reason = "native_unsupported_frame")
             webSocket.cancel()
         }
 
@@ -157,6 +174,6 @@ internal object RemoteMuxTransport {
             finish("close", code, reason)
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
-            finish("fail")
+            finish("fail", reason = "native_socket_failure")
     }
 }

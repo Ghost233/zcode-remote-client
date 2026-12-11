@@ -8,7 +8,7 @@ const script = dart.match(/const kAndroidRemoteMuxScript = r'''([\s\S]*?)'''/)[1
 function fixture({isIframe = false, installed = true} = {}) {
   const commands = [];
   const timers = new Map();
-  let seq = 0;
+  let seq = 0, clock = 0, sequence = 0;
   const doc = new EventTarget();
   doc.hidden = false;
   const location = new URL('https://station.test:33080/');
@@ -21,15 +21,27 @@ function fixture({isIframe = false, installed = true} = {}) {
   if (installed) window.__zcodeRemoteMux = bridge;
   vm.runInNewContext(script, {
     window, document: doc, URL, EventTarget, Event, MessageEvent, CloseEvent,
-    TextEncoder, DOMException, location, performance: {now: () => 0}, crypto: require('node:crypto').webcrypto,
-    setTimeout: fn => {timers.set(++seq, fn); return seq;},
+    TextEncoder, DOMException, location, performance: {now: () => clock}, crypto: require('node:crypto').webcrypto,
+    setTimeout: (fn, delay = 0) => {timers.set(++seq, [clock + delay, fn]); return seq;},
     clearTimeout: id => timers.delete(id),
   });
   return {
     window, doc, BrowserSocket, commands,
-    receive: (id, events) => bridge.onmessage({data: JSON.stringify({id, events})}),
+    receive: (id, events, opts = {}) => {
+      const last = commands.filter(c => c.id === id && c.op === 'poll').at(-1);
+      bridge.onmessage({data: JSON.stringify({
+        id, request: opts.request ?? last.request,
+        batch: {sequence: opts.sequence ?? ++sequence, events},
+      })});
+    },
     hide: value => { doc.hidden = value; doc.dispatchEvent(new Event('visibilitychange')); },
-    tick: () => {const pending = [...timers]; for (const [id, run] of pending) if (timers.delete(id)) run();},
+    tick: () => {
+      if (!timers.size) return;
+      const [id, [at, run]] = [...timers].sort((a,b) => a[1][0] - b[1][0])[0];
+      clock = at;
+      timers.delete(id);
+      run();
+    },
   };
 }
 
@@ -95,16 +107,16 @@ test('foreground drains a backlog in bounded ordered slices without reopening or
   f.receive(s.id, [{t: 'open'}]);
   f.hide(true);
   f.tick();
-  f.hide(false);
   const events = Array.from({length: 11}, (_, i) => ({t:'message', data:String(i)}));
   f.receive(s.id, events);
   assert.deepEqual(got, [0, 1, 2, 3]);
   const before = f.commands.length;
-  f.hide(false); // A repeated visibility event must not overlap a drain.
+  f.hide(false);
+  f.window.__zcodeResumeRemoteMux(); // Native and DOM wake signals coalesce.
   f.tick();
   assert.deepEqual(got, [0, 1, 2, 3, 4, 5, 6, 7]);
   assert.equal(f.commands.length, before);
-  f.tick();
+  for (let i = 0; i < 4 && got.length < events.length; i++) f.tick();
   assert.deepEqual(got, events.map(e => Number(e.data)));
   f.tick();
   assert.equal(f.commands.filter(c => c.op === 'open').length, 1);
@@ -126,4 +138,66 @@ test('socket close follows buffered messages; page disposal cancels remaining sl
     assert.deepEqual(got, dispose ? ['0','1','2','3'] : ['0','1','2','3','4','close']);
     assert.equal(f.commands.at(-1).op, 'discard');
   }
+});
+
+test('resume retries a missing poll callback on the same socket and rejects a stale reply', () => {
+  const f = fixture(), s = new f.window.WebSocket('/api/remote.mux');
+  const got = [];
+  s.onmessage = e => got.push(e.data);
+  f.receive(s.id, [{t:'open'}], {sequence:1});
+  f.hide(true);
+  f.tick();
+  const stale = f.commands.at(-1);
+  f.hide(false);
+  f.window.__zcodeResumeRemoteMux();
+  f.tick();
+  const retried = f.commands.at(-1);
+  assert.equal(retried.op, 'poll');
+  assert.equal(retried.id, stale.id);
+  assert.equal(retried.ack, 1);
+  assert.notEqual(retried.request, stale.request);
+  const events = [{t:'message',data:'a'}, {t:'message',data:'b'}];
+  f.receive(s.id, events, {sequence:2,request:stale.request});
+  assert.deepEqual(got, []);
+  f.receive(s.id, events, {sequence:2,request:retried.request});
+  assert.deepEqual(got, ['a','b']);
+  f.tick();
+  assert.equal(f.commands.at(-1).ack, 2);
+  // Native still holds the old batch if the previous acknowledgement was lost.
+  f.receive(s.id, events, {sequence:2});
+  f.tick();
+  assert.equal(f.commands.at(-1).ack, 2);
+  f.receive(s.id, [{t:'message',data:'c'}], {sequence:3});
+  assert.deepEqual(got, ['a','b','c']);
+  assert.equal(f.commands.filter(c => c.op === 'open').length, 1);
+  assert.equal(f.commands.filter(c => c.op === 'send').length, 0);
+});
+
+test('stalled poll retries even without a visibility event and never replays sends', () => {
+  const f = fixture(), s = new f.window.WebSocket('/api/remote.mux');
+  f.receive(s.id, [{t:'open'}], {sequence:1});
+  s.send('original RPC');
+  f.tick();
+  const stale = f.commands.at(-1);
+  f.tick();
+  assert.equal(f.commands.at(-1).op,'poll');
+  assert.equal(f.commands.at(-1).id,stale.id);
+  assert.notEqual(f.commands.at(-1).request,stale.request);
+  assert.equal(f.commands.filter(c=>c.op==='send').length,1);
+});
+
+test('pagehide discards old socket, and a delayed bridge reply cannot reach its replacement', () => {
+  const f = fixture(), old = new f.window.WebSocket('/api/remote.mux');
+  const got = [];
+  old.onmessage = e => got.push(e.data);
+  f.receive(old.id,[{t:'open'}],{sequence:1});
+  f.tick();
+  const stale = f.commands.at(-1);
+  f.window.dispatchEvent(new Event('pagehide'));
+  const newer = new f.window.WebSocket('/api/remote.mux');
+  newer.onmessage = e => got.push(e.data);
+  f.receive(old.id,[{t:'message',data:'old'}],{sequence:2,request:stale.request});
+  f.receive(newer.id,[{t:'open'},{t:'message',data:'new'}],{sequence:1});
+  assert.deepEqual(got,['new']);
+  assert.notEqual(newer.id,old.id);
 });

@@ -366,7 +366,7 @@ class BrowserView extends StatefulWidget {
 }
 
 class BrowserViewState extends State<BrowserView>
-    with AutomaticKeepAliveClientMixin
+    with WidgetsBindingObserver, AutomaticKeepAliveClientMixin
     implements BrowserSession {
   InAppWebViewController? _controller;
   PullToRefreshController? _pullToRefresh;
@@ -567,6 +567,7 @@ class BrowserViewState extends State<BrowserView>
   @override
   void initState() {
     super.initState();
+    if (Platform.isAndroid) WidgetsBinding.instance.addObserver(this);
     _store = context.read<DeviceStore>();
     _diagnosticsEnabled = _store.loadDiagnosticsEnabled;
     _store.addListener(_onDiagnosticSettingsChanged);
@@ -590,7 +591,16 @@ class BrowserViewState extends State<BrowserView>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    final mux = _remoteMux;
+    final controller = _controller;
+    if (mux != null && controller != null) unawaited(mux.resume(controller));
+  }
+
+  @override
   void dispose() {
+    if (Platform.isAndroid) WidgetsBinding.instance.removeObserver(this);
     _remoteMux?.dispose();
     _store.removeListener(_onDiagnosticSettingsChanged);
     _diagnosticTimer?.cancel();

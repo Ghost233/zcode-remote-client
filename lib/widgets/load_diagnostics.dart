@@ -141,7 +141,20 @@ const loadDiagnosticsScript = r'''
       streams.forEach(r => end(r.id, 'interrupted'));
       streams.clear();
     };
-    socket.addEventListener('close', finish, {once: true});
+    socket.addEventListener('close', event => {
+      finish();
+      if (!active) return;
+      const allowed = {
+        native_queue_limit: 'muxQueueLimit',
+        native_connection_gone: 'muxConnectionGone',
+        native_socket_failure: 'muxSocketFailure',
+        native_bridge_failure: 'muxBridgeFailure',
+        native_unsupported_frame: 'muxSocketFailure',
+      };
+      const status = Object.prototype.hasOwnProperty.call(allowed, event.reason)
+        ? allowed[event.reason] : 'muxClosed';
+      record({id: ++seq, name: 'WebSocket', status, duration: 0});
+    }, {once: true});
     socket.addEventListener('error', finish, {once: true});
     socket.send = function(data) {
       if (!active) {
@@ -251,6 +264,11 @@ class LoadDiagnosticRecord {
     'connected',
     'error',
     'interrupted',
+    'muxQueueLimit',
+    'muxConnectionGone',
+    'muxSocketFailure',
+    'muxBridgeFailure',
+    'muxClosed',
     'jsLocal',
     'jsValidated',
     'jsTransferred',
@@ -325,6 +343,11 @@ class LoadDiagnosticRecord {
     'firstFrame' => '首帧已到',
     'connected' => '已连接',
     'interrupted' => '中断',
+    'muxQueueLimit' => '后台帧积压超限',
+    'muxConnectionGone' => '原生连接已不存在',
+    'muxSocketFailure' => '原生连接中断',
+    'muxBridgeFailure' => '页面与原生桥接失败',
+    'muxClosed' => '连接已关闭',
     'jsLocal' => '未产生网络传输',
     'jsValidated' => '304 缓存校验',
     'jsTransferred' => '有网络传输',

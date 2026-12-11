@@ -77,6 +77,7 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("origin"),
                         call.argument<String>("data"),
                         call.argument<Int>("code"),
+                        call.argument<Number>("ack")?.toLong(),
                     )
                     if (call.method == "open" &&
                         keepAlivePrefs.getBoolean(KEY_KEEP_ALIVE_ENABLED, true) &&

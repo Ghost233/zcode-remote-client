@@ -54,10 +54,13 @@ class AndroidRemoteMux {
   ) async {
     if (_disposed) return;
     String? id;
+    String? op;
+    int? request;
     try {
       final map = jsonDecode(raw) as Map<String, dynamic>;
       id = map['id'] as String;
-      final op = map['op'] as String;
+      op = map['op'] as String;
+      request = map['request'] as int?;
       if (!const {'open', 'send', 'close', 'discard', 'poll'}.contains(op)) {
         return;
       }
@@ -68,12 +71,22 @@ class AndroidRemoteMux {
         'url': map['url'],
         'data': map['data'],
         'code': map['code'],
+        'ack': map['ack'],
       });
       if (op == 'poll' && !_disposed) {
         await sendReply(
-          WebMessage(data: jsonEncode({'id': id, 'events': result})),
-        );
+          WebMessage(
+            data: jsonEncode({
+              'id': id,
+              'request': map['request'],
+              'batch': result,
+            }),
+          ),
+        ).timeout(const Duration(seconds: 3));
       }
+    } on TimeoutException {
+      // Do not let a suspended WebView block every later bridge request.
+      // Native retains the batch and the page retries the poll.
     } catch (_) {
       if (id != null && !_disposed) {
         try {
@@ -81,14 +94,27 @@ class AndroidRemoteMux {
             WebMessage(
               data: jsonEncode({
                 'id': id,
-                'events': [
-                  {'t': 'fail'},
-                ],
+                if (op == 'poll') ...{
+                  'request': request,
+                  'retry': true,
+                } else
+                  'fatal': true,
               }),
             ),
-          );
+          ).timeout(const Duration(seconds: 3));
         } catch (_) {}
       }
+    }
+  }
+
+  Future<void> resume(InAppWebViewController controller) async {
+    if (_disposed) return;
+    try {
+      await controller.evaluateJavascript(
+        source: 'window.__zcodeResumeRemoteMux?.()',
+      );
+    } catch (_) {
+      // The renderer may be gone. The existing recovery path owns navigation.
     }
   }
 
@@ -136,9 +162,13 @@ const kAndroidRemoteMuxScript = r'''
       this.extensions = '';
       this.binaryType = 'blob';
       this.bufferedAmount = 0;
-      this.inflight = false;
+      this.request = 0;
+      this.waiting = 0;
+      this.ack = 0;
+      this.sequence = 0;
       this.idle = 0;
       this.timer = null;
+      this.retryTimer = null;
       this.drainTimer = null;
       this.batch = null;
       this.offset = 0;
@@ -146,17 +176,30 @@ const kAndroidRemoteMuxScript = r'''
       command(this.id, 'open', { url: httpUrl });
       this.poll();
     }
-    poll() {
-      if (this.readyState === 3 || this.inflight || this.batch !== null) return;
+    poll(force = false) {
+      if (this.readyState === 3 || this.batch !== null || (this.waiting && !force)) return;
       clearTimeout(this.timer);
+      clearTimeout(this.retryTimer);
       this.timer = null;
-      this.inflight = true;
-      command(this.id, 'poll');
+      this.waiting = ++this.request;
+      command(this.id, 'poll', { request: this.waiting, ack: this.ack });
+      this.retryTimer = setTimeout(() => this.poll(true), document.hidden ? 4000 : 1500);
+    }
+    wake() {
+      if (this.batch !== null) {
+        clearTimeout(this.drainTimer);
+        this.drain();
+      } else {
+        this.poll(true);
+      }
     }
     emit(event) {
       this.dispatchEvent(event);
       const handler = this['on' + event.type];
-      if (typeof handler === 'function') handler.call(this, event);
+      if (typeof handler === 'function') {
+        try { handler.call(this, event); }
+        catch (error) { if (typeof reportError === 'function') reportError(error); }
+      }
     }
     send(data) {
       if (this.readyState === 0) throw new DOMException('Connecting', 'InvalidStateError');
@@ -203,15 +246,23 @@ const kAndroidRemoteMuxScript = r'''
     cancelDelivery() {
       clearTimeout(this.timer);
       clearTimeout(this.drainTimer);
-      this.timer = this.drainTimer = null;
+      clearTimeout(this.retryTimer);
+      this.timer = this.drainTimer = this.retryTimer = null;
       this.batch = null;
       this.offset = 0;
-      this.inflight = false;
+      this.waiting = 0;
     }
-    accept(events) {
-      if (!this.inflight || this.readyState === 3) return;
-      this.inflight = false;
-      this.batch = events;
+    accept(message) {
+      if (this.readyState === 3 || !this.waiting || this.waiting !== message.request) return;
+      if (message.retry) return; // Retry the same unacknowledged batch, never a send.
+      const packet = message.batch;
+      if (!packet || !Array.isArray(packet.events) || !Number.isSafeInteger(packet.sequence)) return;
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.waiting = 0;
+      this.sequence = packet.sequence;
+      // A lost acknowledgement may replay a batch from native, not to the page.
+      this.batch = this.sequence > 0 && this.sequence <= this.ack ? [] : packet.events;
       this.offset = 0;
       this.drain();
     }
@@ -241,6 +292,7 @@ const kAndroidRemoteMuxScript = r'''
         return;
       }
       this.idle = this.batch.length ? 0 : Math.min(this.idle + 1, 4);
+      this.ack = Math.max(this.sequence, this.ack);
       this.batch = null;
       this.offset = 0;
       this.timer = setTimeout(() => this.poll(), document.hidden
@@ -254,14 +306,27 @@ const kAndroidRemoteMuxScript = r'''
   bridge.onmessage = function (event) {
     try {
       const msg = JSON.parse(event.data);
-      if (Array.isArray(msg.events)) connections.get(msg.id)?.accept(msg.events);
+      const socket = connections.get(msg.id);
+      if (msg.fatal) socket?.finish({t: 'fail', reason: 'native_bridge_failure'});
+      else socket?.accept(msg);
     } catch (_) {}
   };
+  let wakeTimer = null;
+  const wake = () => {
+    if (wakeTimer !== null) return;
+    wakeTimer = setTimeout(() => {
+      wakeTimer = null;
+      for (const socket of connections.values()) socket.wake();
+    }, 0);
+  };
+  window.__zcodeResumeRemoteMux = wake;
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) for (const socket of connections.values()) socket.poll();
+    if (!document.hidden) wake();
   });
   window.addEventListener('pagehide', function (event) {
     if (event.persisted) return;
+    clearTimeout(wakeTimer);
+    wakeTimer = null;
     for (const socket of connections.values()) {
       socket.cancelDelivery();
       socket.readyState = 3;
